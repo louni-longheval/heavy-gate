@@ -15,6 +15,41 @@ start when the machine has room for them.
 No dependencies: Python 3.8+ standard library, POSIX shell, one self-contained HTML page. macOS (Apple
 Silicon and Intel) is the main target; Linux works too, reading `/proc`.
 
+## Table of Contents
+
+- [Why heavy-gate? (Benchmarks & Analysis)](#why-heavy-gate-benchmarks--analysis)
+- [Screenshots](#screenshots)
+- [Quickstart](#quickstart)
+- [How a job gets in](#how-a-job-gets-in)
+- [Auto-tuning](#auto-tuning)
+- [Configuration](#configuration)
+- [Commands](#commands)
+- [The Claude Code hook](#the-claude-code-hook)
+- [Dashboard](#dashboard)
+- [Architecture](#architecture)
+- [Tests](#tests)
+- [Uninstall](#uninstall)
+
+## Why heavy-gate? (Benchmarks & Analysis)
+
+Measured across **401 real jobs over 5h 15m** on an Apple M1 Pro (10 cores / 16 GB RAM) running 4–6 coding agents simultaneously:
+
+![Measured performance: sequential vs 2-job sweet spot vs 3+ parallel saturation](docs/benchmarks.png)
+
+1. **Agents resume coding faster with FIFO queuing:** Even if 3 parallel jobs took *only* 3× longer each (30 s instead of 10 s), all 3 agents stay blocked until `t = 30 s` (30 s average wait). With a queue, Agent 1 resumes coding at `10 s`, Agent 2 at `20 s`, Agent 3 at `30 s` (**20 s average wait — 33% less agent idle time**).
+2. **RAM contention is non-linear (4.6× average slowdown at 3+ jobs):** Once 16 GB RAM spills into SSD swap, average job duration jumps from **20.9 s** (isolated) to **95.2 s** (3+ simultaneous jobs) — even the last job finishes slower than running sequentially.
+3. **Zero crashes under load:** Unthrottled parallel runs hit load > 100, OOM-killed test runners, and crashed the container VM. With `heavy-gate`, peak load stays bounded and **0 jobs crash**.
+4. **Holds the 2-job sweet spot:** At 2 concurrent light jobs, per-job latency rises only +43% (`7.0 s → 10.0 s` median) while doubling concurrency (**+40% net throughput**).
+
+```mermaid
+flowchart LR
+  A["Coding Agents<br/>(Claude, Codex, Cursor)"] --> B["PreToolUse Hook /<br/>heavy-gate CLI"]
+  B -->|"Full suite guard"| X["Blocked unless<br/>ALLOW_FULL_SUITE=1"]
+  B -->|"Queue + nice + caps"| C["heavy-gate<br/>(per-queue lock + load/RAM/swap guard)"]
+  C -->|"1–2 slots"| D["Host Machine<br/>(CPU + RAM + Swap)"]
+  C -.->|"events.log + kqueue"| E["lb-dashboard<br/>(SSE live UI :8765)"]
+```
+
 ## Screenshots
 
 **Live dashboard (dark mode)** — real-time SSE stream, soft-log load & swap charts with threshold gradient, connected FIFO node queues, and per-thread activity bars:
