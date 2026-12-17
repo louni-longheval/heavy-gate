@@ -15,12 +15,24 @@ start when the machine has room for them.
 No dependencies: Python 3.8+ standard library, POSIX shell, one self-contained HTML page. macOS (Apple
 Silicon and Intel) is the main target; Linux works too, reading `/proc`.
 
+## Screenshots
+
+**Live dashboard (dark mode)** — real-time SSE stream, soft-log load & swap charts with threshold gradient, connected FIFO node queues, and per-thread activity bars:
+
+![heavy-gate live dashboard in dark mode](docs/dashboard-dark.png)
+
+**Light mode & frozen blocked state** — when load or swap hits the limit, queues freeze with the culprit process named directly on the gate:
+
+![heavy-gate dashboard in light mode with frozen blocked queues](docs/dashboard-light-frozen.png)
+
+**5-tier pixel workshop** — 30 fps isometric scene that escalates from calm coffee break (Level 0) to 6 panicked workers running around a burning workshop (Level 4):
+
 ![The dashboard's pixel workshop at its five load levels](docs/workshop-tiers.png)
 
 ## Quickstart
 
 ```sh
-git clone <this repo> heavy-gate && cd heavy-gate
+git clone https://github.com/louni-longheval/heavy-gate.git && cd heavy-gate
 ./install.sh --dry-run   # see what it would do
 ./install.sh             # install
 ```
