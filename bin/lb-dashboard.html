@@ -1,0 +1,1271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>heavy-gate · Load balancer</title>
+<style>
+  :root {
+    color-scheme:dark;
+    --bg:#101011; --card:#000; --ink:#f4f4f5; --ink-2:#bcbcc1; --ink-3:#929297;
+    --line:#242426; --grid:#38383b; --series:#fafafa;
+    --good:#61e5a2; --good-bg:#0a2015; --warn:#ffc05b; --warn-bg:#231b0e;
+    --crit:#ff7979; --crit-bg:#2e1111; --idle:#b6b6bb; --idle-bg:#19191b; --run:#89bdff; --run-bg:#0c1c30;
+    --mono:ui-monospace,"SF Mono",Menlo,monospace;
+    --chip:#101010; --hover:#121212; --pending:#323234; --hatch-a:#ff8484; --hatch-b:#492223;
+    --hold-dot:#393939; --hold-bg:#171717; --hold-ink:#ccc; --resting:#ddd; --fill-from:#343434;
+    --stipple:#888; --rule:#777; --tick:#ff6868; --head-fill:#fff; --head-stroke:#000; --tri-fill:#000;
+    --swap-series:#ffae72; --swap-fill:#ffae7218;
+  }
+  /* light theme: chosen by the toggle (data-theme), else by the system */
+  :root[data-theme=light] {color-scheme:light;
+    --bg:#f4f4f5; --card:#fff; --ink:#111113; --ink-2:#45454b; --ink-3:#6b6b71;
+    --line:#e2e2e5; --grid:#cfcfd4; --series:#18181b;
+    --good:#15803d; --good-bg:#e5f5eb; --warn:#9a6700; --warn-bg:#fdf3dc;
+    --crit:#c62828; --crit-bg:#fdeaea; --idle:#5c5c63; --idle-bg:#ededf0; --run:#1d5fb8; --run-bg:#e7effb;
+    --chip:#f7f7f8; --hover:#f4f4f6; --pending:#dcdce0; --hatch-a:#d64545; --hatch-b:#f6d4d4;
+    --hold-dot:#c9c9ce; --hold-bg:#f3f3f5; --hold-ink:#45454b; --resting:#3a3a40; --fill-from:#d4d4d8;
+    --stipple:#9a9aa0; --rule:#a1a1a8; --tick:#d93636; --head-fill:#18181b; --head-stroke:#fff; --tri-fill:#fff;
+    --swap-series:#d9622b; --swap-fill:#d9622b22;}
+  @media (prefers-color-scheme: light) { :root:not([data-theme=dark]) {color-scheme:light;
+    --bg:#f4f4f5; --card:#fff; --ink:#111113; --ink-2:#45454b; --ink-3:#6b6b71;
+    --line:#e2e2e5; --grid:#cfcfd4; --series:#18181b;
+    --good:#15803d; --good-bg:#e5f5eb; --warn:#9a6700; --warn-bg:#fdf3dc;
+    --crit:#c62828; --crit-bg:#fdeaea; --idle:#5c5c63; --idle-bg:#ededf0; --run:#1d5fb8; --run-bg:#e7effb;
+    --chip:#f7f7f8; --hover:#f4f4f6; --pending:#dcdce0; --hatch-a:#d64545; --hatch-b:#f6d4d4;
+    --hold-dot:#c9c9ce; --hold-bg:#f3f3f5; --hold-ink:#45454b; --resting:#3a3a40; --fill-from:#d4d4d8;
+    --stipple:#9a9aa0; --rule:#a1a1a8; --tick:#d93636; --head-fill:#18181b; --head-stroke:#fff; --tri-fill:#fff;
+    --swap-series:#d9622b; --swap-fill:#d9622b22;} }
+  .theme-btn {font:12px var(--mono);color:var(--ink-2);background:none;border:1px solid var(--line);border-radius:999px;padding:2px 10px;cursor:pointer}
+  .theme-btn:hover {color:var(--ink)}
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+         font-variant-numeric: tabular-nums; }
+  main { max-width: 1280px; margin: 0 auto; padding: 24px 24px 48px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+  h1 { font-size: 20px; font-weight: 650; margin: 0; letter-spacing: -.01em; }
+  h2 { font-size: 15px; font-weight: 650; margin: 0; }
+  .section-head { display: flex; align-items: baseline; gap: 12px; margin: 28px 0 10px; }
+  .section-head .sub { margin-left: auto; }
+  .card h3 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 0 0 10px; }
+  .sub { color: var(--ink-3); font-size: 13px; }
+  .spacer { flex: 1; }
+  .grid { display: grid; gap: 12px; }
+  .tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .threads { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+  @media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, 1fr); } .two { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+  .tile .label { color: var(--ink-2); font-size: 12px; }
+  .tile .value { font-size: 26px; font-weight: 650; letter-spacing: -.02em; margin-top: 2px; }
+  .tile .value small { font-size: 14px; font-weight: 500; color: var(--ink-3); }
+  .tile .foot { color: var(--ink-3); font-size: 12px; margin-top: 2px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+          font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .good { color: var(--good); background: var(--good-bg); }
+  .warn { color: var(--warn); background: var(--warn-bg); }
+  .crit { color: var(--crit); background: var(--crit-bg); }
+  .idle { color: var(--idle); background: var(--idle-bg); }
+  .run { color: var(--run); background: var(--run-bg); }
+  .kdot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 6px; vertical-align: 0; }
+
+  /* Queue graph: free-floating pipelines on the page background, no outer card box. */
+  #queues {display:flex;flex-direction:column;gap:8px;padding:0;overflow:visible}
+  .queue .lane {display:flex;align-items:center;padding:0;--wire:36px}
+  .queue .gate,.queue .node {background:var(--card);border:1px solid var(--grid);border-radius:11px;padding:9px 12px}
+  .queue .gate {flex:none;width:214px;position:relative;margin:4px 0}
+  .queue .gate-head,.queue .controls,.queue .title,.queue .detail {display:flex;align-items:center;gap:7px}
+  .queue .gate-head,.queue .controls {justify-content:space-between}
+  .queue .gate b {font-weight:550}
+  .queue .reason {color:var(--warn);font-size:12px;margin-top:5px;overflow-wrap:anywhere}
+  .queue .controls {margin-top:7px;color:var(--ink-2);font-size:12px}
+  .queue button {border:1px solid var(--grid);background:var(--chip);color:var(--ink);border-radius:7px;width:30px;height:24px;cursor:pointer}
+  .queue button:disabled {opacity:.35;cursor:default}
+  .queue button:enabled:hover {background:var(--grid)}
+  .queue .track {flex:1;min-width:0;display:flex;align-items:center;overflow-x:auto;scrollbar-width:none;padding:8px 36px 8px 0;
+    -webkit-mask-image:linear-gradient(to right,#000 0,#000 calc(100% - 36px),transparent 100%);
+    mask-image:linear-gradient(to right,#000 0,#000 calc(100% - 36px),transparent 100%)}
+  .queue .track::-webkit-scrollbar {display:none}
+  .queue .node {position:relative;flex:none;width:204px;margin-left:var(--wire);font-size:13px;border-color:var(--line)}
+  .queue .title {font-weight:600}
+  .queue .truncate {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .queue .detail {font:11px/1.5 var(--mono);color:var(--ink-2);margin-top:4px;justify-content:space-between}
+  .queue .elapsed {white-space:nowrap;color:var(--accent,var(--ink-2))}
+  .queue .rank {flex:none;min-width:18px;padding:0 3px;text-align:center;border-radius:10px;background:var(--ink);color:var(--card);font:600 11px/18px var(--mono)}
+  .queue .active {--accent:color-mix(in srgb,var(--kind) 64%,var(--ink));width:244px;
+    background:color-mix(in srgb,var(--kind) 10%,var(--card));border-color:color-mix(in srgb,var(--accent) 50%,var(--card));
+    box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 7%,transparent)}
+  .queue .bypass {--accent:var(--warn);background:var(--warn-bg)}
+  .queue .tag:empty {display:none}
+  .queue .tag {white-space:nowrap;color:var(--warn);font-size:11px;margin-left:auto}
+  .queue .live {flex:none;width:7px;height:7px;background:var(--accent);border-radius:50%;margin:0 3px;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}
+  .queue .vacant {background:transparent;color:var(--ink-3);border:1px dashed var(--grid);text-align:center;padding:7px}
+  .queue .edge {position:absolute;width:var(--wire);height:10px;left:calc(-1px - var(--wire));top:calc(50% - 5px);overflow:visible;stroke:var(--grid);fill:none}
+  .queue .signal {stroke:var(--accent,var(--ink-3));stroke-dasharray:4 8;stroke-linecap:round}
+  .queue .vacant .signal {display:none}
+  .queue .socket {position:absolute;top:calc(50% - 3.5px);width:7px;height:7px;border-radius:50%;background:var(--card);border:1.5px solid var(--accent,var(--ink-3));z-index:1}
+  .queue .in {left:-4px}
+  .queue .out {right:-4px}
+  .queue .gate .out {border-color:var(--kind)}
+  .queue .track {position:relative;overflow-anchor:none}
+  .queue .fold {display:grid;grid-template-rows:0fr;opacity:0;visibility:hidden}
+  .queue .fold.open {grid-template-rows:1fr;opacity:1;visibility:visible}
+  .queue .fold>div {min-height:0;overflow:hidden}
+  .queue .tail .out {opacity:0}
+  .queue .leaving {position:absolute;margin:0;pointer-events:none}
+  /* Ice stays on the lane. Leave node transforms and sizing to FLIP. */
+  .queue .lane {
+    --ice:light-dark(#708797,#a2b9c9);
+    --ice-ink:light-dark(#415969,#b3c6d3);
+    --ice-rim:color-mix(in srgb,var(--ice) 32%,var(--line));
+    --ice-wire:color-mix(in srgb,var(--ice) 40%,var(--grid));
+    --ice-glass:color-mix(in srgb,var(--ice) 6%,var(--card));
+  }
+  .queue .blocked :is(.gate,.waiting) {
+    background-color:var(--ice-glass);border-color:var(--ice-rim)}
+  .queue :is(.gate,.node)::before {
+    content:"";position:absolute;pointer-events:none;opacity:0;
+    inset:0;border-radius:inherit;clip-path:inset(0 100% 0 0);
+    background:linear-gradient(155deg,light-dark(#ffffffa6,#dbeeff0e),transparent 52%)}
+  .queue .blocked :is(.gate,.waiting)::before {opacity:1;clip-path:inset(0)}
+  .queue .blocked .pill {
+    color:var(--ice-ink);background:color-mix(in srgb,var(--ice) 16%,var(--card));
+    box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ice) 18%,transparent)}
+  .queue .blocked .pill::before {
+    width:13px;height:13px;border-radius:0;
+    mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round'%3E%3Cpath id='a' d='M8 1v14M6 2l2 2 2-2M6 14l2-2 2 2'/%3E%3Cuse href='%23a' transform='rotate(60 8 8)'/%3E%3Cuse href='%23a' transform='rotate(120 8 8)'/%3E%3C/svg%3E") center/contain no-repeat}
+  .queue .blocked .reason,.queue .blocked .waiting .elapsed {color:var(--ice-ink)}
+  .queue .blocked .socket {border:1px solid var(--ice-wire);background-color:var(--ice-glass)}
+  .queue .lane.blocked .edge {stroke:var(--ice-wire);stroke-width:1}
+  .queue .blocked .signal {opacity:0;animation-play-state:paused}
+  .queue .bypass .edge {stroke:color-mix(in srgb,var(--warn) 42%,var(--grid))}
+  @keyframes queueFlow {to {stroke-dashoffset:-12}}
+  @media(prefers-reduced-motion:no-preference){
+    .queue .track {scroll-behavior:smooth}
+    .queue :is(.gate,.node)::before {transition:clip-path .48s ease,opacity .36s}
+    .queue .edge {transition:stroke .32s,stroke-width .32s}
+    .queue .reason {transition:color .24s}
+    .queue .signal {animation:queueFlow 1.15s linear infinite;transition:opacity .24s,stroke .3s}
+    .queue .live {animation:pulse 1.8s ease-in-out infinite}
+    .queue .node,.queue .gate,.queue .socket,.queue .pill {
+      transition:background-color .32s,border-color .32s,box-shadow .34s,color .24s}
+    .queue .out {transition:opacity .2s,border-color .3s,background-color .32s,box-shadow .34s}
+    .queue .fold {transition:grid-template-rows .3s ease,opacity .2s,visibility .3s}
+    .queue .elapsed {transition:color .3s}
+  }
+  .queue .settle * {transition:none!important}
+  @media(max-width:680px){
+    .queue .lane {flex-direction:column;padding:14px;--wire:20px}
+    .queue .gate,.queue .node {width:100%;margin:0}
+    .queue .track {flex-direction:column;width:100%;padding:0;overflow:visible;-webkit-mask-image:none;mask-image:none}
+    .queue .node {margin-top:var(--wire)}
+    .queue .controls {display:none}
+    .queue .node.leaving {margin:0}
+    .queue .edge {left:calc(24px - var(--wire)/2);top:calc(-6px - var(--wire)/2);transform:rotate(90deg)}
+    .queue .socket {left:20.5px;top:-4px}
+    .queue .out {top:auto;bottom:-4px}
+    .queue .title .truncate {white-space:normal;overflow-wrap:anywhere}
+  }
+
+  /* thread cards */
+  .thread .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .thread .name { font-weight: 650; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .thread .now { margin-top: 8px; font-size: 13px; min-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .thread .stats { display: flex; gap: 14px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line);
+                   font-size: 12px; color: var(--ink-3); flex-wrap: wrap; }
+  .thread .stats b { color: var(--ink); font-size: 14px; font-weight: 650; margin-right: 3px; }
+  .thread .ctr { font-size: 12px; color: var(--ink-3); margin-top: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* timeline */
+  .tl { position: relative; }
+  .tl svg { display: block; width: 100%; height: auto; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin-bottom: 8px; }
+  .legend span { display: inline-flex; align-items: center; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { font: inherit; font-size: 12px; border: 0; background: transparent; color: var(--ink-2); padding: 3px 10px; cursor: pointer; }
+  .seg button.on { background: var(--ink); color: var(--card); }
+  .tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--card); font-size: 12px;
+         padding: 6px 9px; border-radius: 6px; line-height: 1.4; max-width: 360px; opacity: 0; transition: opacity .1s; z-index: 2; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+  th { text-align: left; font-weight: 500; color: var(--ink-3); font-size: 12px; padding: 0 8px 6px 0; }
+  td { padding: 7px 8px 7px 0; border-top: 1px solid var(--line); vertical-align: top; }
+  td.num, th.num { text-align: right; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--ink-3); }
+  .ellipsis, .ellipsis * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
+         background: var(--idle-bg); color: var(--ink-2); }
+  .owner { font-weight: 600; }
+  .empty { color: var(--ink-3); font-size: 13px; padding: 6px 0; }
+  .chart { position: relative; }
+  .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .chart .tip { transform: translate(-50%, -120%); white-space: nowrap; }
+  .chart-head { display: flex; justify-content: space-between; align-items: baseline; }
+  details > summary { cursor: pointer; list-style: none; }
+  details > summary::-webkit-details-marker { display: none; }
+  details > summary .section-head::after { content: "▸"; color: var(--ink-3); margin-left: 6px; }
+  details[open] > summary .section-head::after { content: "▾"; }
+  main {max-width:1220px}
+  .card {border-radius:20px;padding:18px 20px}
+  header.card {justify-content:space-between;padding:4px 5%;margin-bottom:12px;overflow:hidden}
+  #room {width:320px;height:164px;image-rendering:pixelated}
+  .meta,#overall {display:flex;align-items:center;gap:14px;color:var(--ink-3);font:12px var(--mono);flex-wrap:wrap}
+  #updated {color:var(--ink-2)}
+  h1 {font-size:clamp(25px,3vw,38px);letter-spacing:-.045em;font-weight:550;margin:7px 0 12px}
+  h2 {font-size:18px;letter-spacing:-.025em}
+  .card h3 {font-size:14px;font-weight:500}
+  .section-head {margin:24px 4px 10px;align-items:center}
+  .section-head .sub {font-size:12px;text-align:right}
+  .tile .value,.stats b,.num,td:first-child,.seg,svg text,.foot {font-family:var(--mono)}
+  .tile .value {display:flex;align-items:baseline;gap:6px;min-height:43px;font-weight:500;flex-wrap:wrap}
+  .tile .value small {font-size:12px}
+  .tile .label {font-size:13px;margin-bottom:6px}
+  .tile .foot {font-size:11px}
+  #t-press .pill {margin-top:5px;font:500 16px system-ui;padding:0;background:none}
+  .plots {margin-top:12px}
+  #c-swap {--series:var(--swap-series)}
+  .chart-head {gap:6px;flex-wrap:wrap;font-size:12px;color:var(--ink-3)}
+  .chart-head b {font:12px var(--mono);color:var(--warn)}
+  .thread .name {font-size:14px;font-weight:550}
+  .kdot {border-radius:50%;width:8px;height:8px;margin-right:8px}
+  .pill {font-weight:500}
+  .segments {display:flex;gap:3px;margin-top:12px;height:16px;align-items:center}
+  .strip {display:flex;gap:3px;overflow:hidden;min-width:0;justify-content:flex-end}
+  .segments i {height:15px;flex:0 0 5px;border-radius:4px;background:var(--good)}
+  .segments .outside {border:1px solid var(--warn);background:none}
+  .segments .wait {background:repeating-linear-gradient(45deg,var(--stipple) 0 2px,var(--pending) 2px 4px)}
+  .segments .mono {margin-left:auto;padding-left:6px;color:var(--ink-2);white-space:nowrap}
+  .thread .stats {gap:6px 12px}
+  .thread .stats b {font-size:12px}
+  #done,#events,#docker,#top,#tl-body {overflow:auto}
+  #done table {min-width:800px}
+  #events table,#docker table {min-width:515px}
+  .tl svg {min-width:850px}
+  td {overflow-wrap:anywhere;padding-block:10px}
+  tbody tr:hover {background:var(--hover)}
+  @media(max-width:1050px){.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  @media(max-width:800px){
+    main {padding:12px}
+    header.card {justify-content:center;text-align:center;padding:20px 0 0;gap:0;flex-direction:column}
+    .meta,#overall {justify-content:center;gap:8px;font-size:11px}
+    .tiles {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .tile:last-child {grid-column:1/-1}
+    .card:not(.queue,header) {padding:14px}
+    .tile .value {font-size:21px}
+    .grid {gap:8px}
+    .threads {grid-template-columns:1fr}
+    .thread .top {flex-wrap:wrap}
+  }
+  @media(max-width:345px){#room {width:160px;height:82px}}
+  .digit {display:inline-block;vertical-align:top;overflow:hidden;height:1.45em;line-height:1.45}
+  .digit span {display:block}
+  .counter {white-space:pre;display:inline-block}
+  .segments .wait {background:repeating-linear-gradient(45deg,var(--hatch-a) 0 2px,var(--hatch-b) 2px 4px)}
+  .segments .pending {background:var(--pending)}
+  .chart .head circle:last-child {filter:drop-shadow(0 0 3px var(--series))}
+  .chart .trace path:last-child {stroke-linecap:round}
+  .chart .trace {pointer-events:none}
+  .thread.resting .segments i,.thread.resting .name {opacity:.62}
+  .thread.resting .name {color:var(--resting)}
+  .hold {position:absolute;right:14px;bottom:44px;width:30%;height:119px;border-radius:10px;
+    display:grid;align-content:center;gap:6px;padding:10px;overflow:hidden;
+    background:radial-gradient(var(--hold-dot) .7px,transparent 1px) 0 0/4px 4px,var(--hold-bg);
+    font-size:12px;line-height:1.35;pointer-events:none}
+  .hold span {color:var(--hold-ink);font:11px var(--mono);overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+  .hold b {font-weight:550}
+  .chart {overflow:hidden}
+  .band-key {display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--crit);opacity:.25;vertical-align:-1px}
+  .chart svg {position:relative;z-index:1}
+  .hold {z-index:2}
+  .chart .tip {z-index:3}
+  @keyframes arrival {from {transform:translateX(110%);opacity:0}}
+  @keyframes roll {from {transform:translateY(-50%)}}
+  @keyframes pulse {50% {opacity:.42}}
+  @keyframes fillJob {from {background:var(--fill-from);border-color:var(--fill-from)}}
+  @keyframes drop {from {transform:scaleY(0)}}
+  @media(prefers-reduced-motion:no-preference){
+    .hold {animation:arrival .45s ease-out}
+    .digit span {animation:roll .45s cubic-bezier(.15,.7,.25,1) both}
+    .segments .active {animation:pulse 1.4s infinite}
+    .segments .new {animation:fillJob .28s ease-out both}
+    .segments .new.active {animation:fillJob .28s both,pulse 1.4s .3s infinite}
+    .drop {transform-box:fill-box;transform-origin:top;animation:drop .42s ease-out both}
+  }
+  @media(prefers-reduced-motion:reduce){.tip{transition:none}}
+  @media(max-width:500px){.hold {padding:6px;font-size:11px}.hold span {font-size:10px}}
+</style>
+<script>{const t=localStorage.getItem('lb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}</script>
+</head>
+<body>
+<main>
+  <header class="card">
+    <div class="summary">
+      <div class="meta"><span id="machine"></span><span id="updated">Connecting…</span><button id="theme" type="button" class="theme-btn"></button></div>
+      <h1>Load balancer</h1>
+      <div id="overall"></div>
+    </div>
+    <canvas id="room" width="160" height="82" aria-hidden="true"></canvas>
+  </header>
+  <div id="err"></div>
+
+  <section class="grid tiles">
+    <div class="card tile"><div class="label">Load · 1 min</div><div class="value" id="t-load">–</div><div class="foot" id="t-load-f"></div></div>
+    <div class="card tile"><div class="label">RAM used</div><div class="value" id="t-ram">–</div><div class="foot">excluding file cache</div></div>
+    <div class="card tile"><div class="label">Swap</div><div class="value" id="t-swap">–</div><div class="foot" id="t-swap-f"></div></div>
+    <div class="card tile"><div class="label">Memory pressure</div><div class="value" id="t-press">–</div><div class="foot" id="t-press-f">kernel level</div></div>
+    <div class="card tile"><div class="label">Queue</div><div class="value" id="t-queue">–</div><div class="foot" id="t-queue-f"></div></div>
+  </section>
+
+  <section class="grid two plots" aria-label="Machine history">
+    <div class="card chart" id="c-load"><div class="chart-head"><h3>Load · 1 min</h3></div></div>
+    <div class="card chart" id="c-swap"><div class="chart-head"><h3>Swap · MB</h3></div></div>
+  </section>
+  <div class="section-head"><h2>Queues</h2><span class="sub">First come, first served</span></div>
+  <section class="queue" id="queues"></section>
+
+  <div class="section-head"><h2>Threads</h2><span class="sub">Last hour · 10 s per segment, 10 max per job</span></div>
+  <section class="grid threads" id="threads"></section>
+
+  <div class="section-head"><h2>Timeline</h2>
+    <span class="seg" id="range"><button data-h="1" class="on">1 h</button><button data-h="3">3 h</button></span>
+  </div>
+  <section class="card tl" id="timeline">
+    <div class="legend" id="legend"></div>
+    <div id="tl-body"></div>
+  </section>
+
+  <div class="card" style="margin-top:12px"><h3>Finished jobs</h3><div id="done"></div></div>
+
+  <div class="section-head"><h2>Machine</h2></div>
+  <section class="grid two" style="margin-top:12px">
+    <div class="card"><h3>Docker containers</h3><div id="docker"></div></div>
+    <div class="card"><h3>Top processes</h3><div id="top"></div></div>
+  </section>
+
+  <details style="margin-top:4px" open>
+    <summary><div class="section-head"><h2>Event log</h2><span class="sub">queue entries and exits, and notes</span></div></summary>
+    <section class="card"><div id="events"></div></section>
+  </details>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const num = (v, d = 0) => (+v).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const mb = m => m >= 1024 ? `${num(m/1024, 1)} GB` : `${num(m)} MB`;
+const dur = s => { s = Math.max(0, Math.round(s)); return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s/60)} min${s%60 ? ' ' + String(s%60).padStart(2,'0') : ''}` : `${Math.floor(s/3600)} h ${String(Math.floor(s%3600/60)).padStart(2,'0')}`; };
+const hm = t => new Date(t*1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+const hms = t => new Date(t*1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+const pill = (cls, text) => `<span class="pill ${cls}">${esc(text)}</span>`;
+// Queues, labels and colors come from config.json through /api/state: nothing here knows a toolchain.
+let QUEUES = {};
+const label = k => QUEUES[k]?.label || k;
+const kcolor = k => QUEUES[k]?.color || 'var(--ink-3)';
+const kdot = k => `<i class="kdot" style="background:${esc(kcolor(k))}"></i>`;
+// A thread name, or the worktree folder when the owner list doesn't know it yet.
+// unknown thread: name it by its project folder, skipping generic path parts
+const GENERIC = new Set(['~', 'Library', 'Caches', 'Developer', 'Projects', 'worktrees', 'desktop', 'backend', 'frontend', '']);
+const who = x => x.owner || `? ${(x.where || '').split('/').filter(p => !GENERIC.has(p)).pop() || x.what || 'unknown'}`;
+let last = 0, rangeH = 1, data = null;
+
+function table(cols, rows, empty) {
+  if (!rows.length) return `<div class="empty">${empty}</div>`;
+  return `<table><thead><tr>${cols.map(c => `<th class="${c.cls||''}"${c.w ? ` style="width:${c.w}px"` : ''}>${c.h}</th>`).join('')}</tr></thead><tbody>${
+    rows.map(r => `<tr>${cols.map(c => `<td class="${c.cls||''}">${c.f(r)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+}
+
+function queueLane(kind) {
+  const lane = document.createElement('div');
+  lane.className = 'lane';
+  lane.style.setProperty('--kind', kcolor(kind));
+  lane.innerHTML = `<div class="gate">
+    <div class="gate-head"><b>${kdot(kind)}${esc(label(kind))}</b><span class="pill"></span></div>
+    <div class="fold"><div><div class="reason"></div></div></div>
+    <div class="fold"><div><div class="controls"><button aria-label="Previous jobs">←</button><span></span><button aria-label="Next jobs">→</button></div></div></div>
+    <i class="socket out"></i></div>
+    <div class="track" role="group" aria-label="${esc(label(kind))} queue"></div>`;
+  const track = lane.querySelector('.track'), controls = lane.querySelector('.controls');
+  const [prev,next] = controls.querySelectorAll('button');
+  function syncScroll() {
+    const limit = track.scrollWidth - track.clientWidth;
+    controls.closest('.fold').classList.toggle('open',!queueMobile.matches && limit > 1);
+    prev.disabled = track.scrollLeft <= 1;
+    next.disabled = track.scrollLeft >= limit - 1;
+  }
+  prev.onclick = () => track.scrollBy({left:-track.clientWidth * .85});
+  next.onclick = () => track.scrollBy({left:track.clientWidth * .85});
+  track.onscroll = syncScroll;
+  new ResizeObserver(syncScroll).observe(track);
+  $('queues').append(lane);
+  return {lane,track,syncScroll,items:[]};
+}
+
+const queueLanes = new Map();
+const queueMobile = matchMedia('(max-width:680px)');
+const queueEase = 'cubic-bezier(.22,.75,.22,1)';
+function queueText(el, value) {
+  const text = String(value ?? '');
+  if (el.textContent !== text) el.textContent = text;
+}
+
+function queueNode(job) {
+  const node = document.createElement('div');
+  node.innerHTML = `<svg class="edge" aria-hidden="true" viewBox="0 0 36 10" preserveAspectRatio="none">
+    <path d="M0 5H36"/><path class="signal" d="M0 5H36"/></svg>
+    <i class="socket in"></i><i class="socket out"></i>
+    ${job ? '<div class="title"><span class="marker"></span><span class="truncate"></span><span class="tag"></span></div><div class="detail"><span class="truncate"></span><span class="elapsed"></span></div>' : 'No jobs waiting'}`;
+  return node;
+}
+
+// Reserve exact PIDs first. A gate process can disappear one or two samples
+// before its command starts. Only bridge a missing head while the lock is held.
+function queueItems(state, g, running, waiting) {
+  const old = state.items, now = Date.now();
+  const items = [...running,...waiting].map((job,i) => ({
+    job, active:i < running.length, key:String(job.pid ?? i)
+  }));
+  const byKey = new Map(old.map(x => [x.key,x]));
+  const present = new Set(items.map(item => item.key));
+  const missing = old.filter(x => x.job && !x.active && !present.has(x.key) &&
+    (!x.until || x.until > now));
+  for (const item of items) {
+    const j = item.job;
+    item.node = byKey.get(item.key)?.node;
+    if (item.node || !item.active || j.via === 'bypass') continue;
+    const match = missing.find(x => j.owner && j.owner === x.job.owner) ||
+      missing.find(x => j.where && j.where === x.job.where && (!j.owner || !x.job.owner));
+    if (match) {
+      item.node = match.node;
+      missing.splice(missing.indexOf(match),1);
+    }
+  }
+  clearTimeout(state.expiry);
+  const head = old.find(x => x.job && !x.active);
+  if (g.lock_held && missing.includes(head) && (head.job.owner || head.job.where)) {
+    const until = head.until ?? now + 4500;
+    items.splice(running.length,0,{...head,until});
+    state.expiry = setTimeout(() => renderQueue(state,g,running,waiting),until-now+1);
+  }
+  if (!items.length) items.push({key:'empty',node:old.find(x => !x.job)?.node});
+  return items;
+}
+
+function renderQueue(state,g,running,waiting) {
+  const {lane,track,syncScroll,items:old} = state;
+  const items = queueItems(state,g,running,waiting);
+  const mobile = queueMobile.matches, axis = mobile ? 'Y' : 'X';
+  const motion = old.length && !still.matches && !document.hidden && !lane.classList.contains('settle');
+  const changed = old.length !== items.length || items.some((x,i) =>
+    x.node !== old[i]?.node || x.active !== old[i]?.active || x.key !== old[i]?.key);
+  const flip = motion && changed;
+  const scroll = track.scrollLeft;
+  const layout = node => mobile ? node.offsetTop : node.offsetLeft-track.scrollLeft;
+  const first = new Map();
+  let height;
+  if (flip) {
+    const origin = track.getBoundingClientRect()[mobile ? 'top':'left'];
+    height = track.getBoundingClientRect().height;
+    for (const {node} of old) {
+      const r = node.getBoundingClientRect();
+      first.set(node,{layout:layout(node),pos:(mobile ? r.top:r.left)-origin,width:r.width});
+    }
+  }
+  const status = lane.querySelector('.pill'), reason = lane.querySelector('.reason');
+  const count = items.filter(x => x.job && !x.active).length;
+  lane.classList.toggle('blocked',!!g.blocked);
+  status.className = 'pill ' + (g.blocked ? 'warn' : running.length ? 'run' : 'good');
+  queueText(status,g.blocked ? 'Blocked' : running.length ? 'Busy' : 'Free');
+  const message = g.blocked || (count && !running.length && g.lock_held
+    ? `Slot frees up in ${Math.max(0,g.lock_ttl - g.lock_age)} s at most` : '');
+  if (message) queueText(reason,message);
+  reason.closest('.fold').classList.toggle('open',!!message);
+  queueText(lane.querySelector('.controls span'),count ? `${count} waiting` : `${running.length} running`);
+
+  const keep = new Set(items.map(x => x.node));
+  for (const {node} of old) {
+    if (keep.has(node)) continue;
+    if (!flip) { node.remove(); continue; }
+    const {pos,width} = first.get(node);
+    const opacity = getComputedStyle(node).opacity;
+    node.moveAnim?.cancel();
+    node.sizeAnim?.cancel();
+    node.classList.add('leaving');
+    track.append(node);
+    node.setAttribute('aria-hidden','true');
+    Object.assign(node.style,mobile ? {top:pos+'px',left:'0'} :
+      {left:(pos+scroll)+'px',width:width+'px',top:'50%',translate:'0 -50%'});
+    const exit = node.animate([{opacity,transform:'none'},{opacity:0,transform:`translate${axis}(-12px) scale(.95)`}],
+      {duration:210,easing:'ease-out',fill:'forwards'});
+    exit.onfinish = exit.oncancel = () => { node.remove(); syncScroll(); };
+  }
+
+  items.forEach((item,i) => {
+    const {job,active,key} = item, bypass = active && job.via === 'bypass';
+    const node = item.node ??= queueNode(job);
+    item.promote = active && node.classList.contains('waiting');
+    item.ignite = item.promote || (bypass && !node.classList.contains('bypass'));
+    node.dataset.key = key;
+    node.className = 'node ' + (!job ? 'vacant' : active ? (bypass ? 'active bypass' : 'active') : 'waiting')
+      + (i === items.length-1 ? ' tail' : '');
+    const next = track.children[i] || null;
+    if (next !== node) {
+      if (node.isConnected && track.moveBefore) track.moveBefore(node,next);
+      else track.insertBefore(node,next);
+    }
+    if (!job) return;
+    node.title = [who(job),job.what,job.where].filter(Boolean).join(' — ');
+    const marker = node.querySelector('.marker');
+    marker.className = active ? 'marker live' : 'marker rank';
+    queueText(marker,active ? '' : i-running.length+1);
+    queueText(node.querySelector('.title .truncate'),who(job));
+    queueText(node.querySelector('.tag'),bypass ? 'bypass' : '');
+    queueText(node.querySelector('.detail .truncate'),active ? job.what : item.until ? 'Starting…' : 'Waiting');
+    queueText(node.querySelector('.elapsed'),dur(job.age_s));
+  });
+  state.items = items;
+  if (flip) {
+    track.resizeAnim?.cancel();
+    // Transformed and departing nodes can temporarily inflate scrollWidth.
+    const tail = items.at(-1).node;
+    const end = tail.offsetLeft + tail.offsetWidth + parseFloat(getComputedStyle(track).paddingRight);
+    const left = mobile ? 0 : Math.min(scroll,Math.max(0,end-track.clientWidth));
+    if (track.scrollLeft !== left) track.scrollTo({left,behavior:'instant'});
+    const target = track.offsetHeight;
+    if (Math.abs(height-target) > 1)
+      track.resizeAnim = track.animate([{height:height+'px'},{height:target+'px'}],{duration:360,easing:queueEase});
+    const positions = items.map(({node}) => layout(node));
+    items.forEach(({node,promote,ignite},i) => {
+      const before = first.get(node);
+      const delta = before ? before.pos-positions[i] : mobile ? 12 : 22;
+      // Preserve the animation clock when another change only affects the tail.
+      if (!before || before.layout !== positions[i]) {
+        node.moveAnim?.cancel();
+        if (Math.abs(delta) > .5) {
+          node.moveAnim = node.animate([{transform:`translate${axis}(${delta}px)`},{transform:'none'}],
+            {duration:380,easing:queueEase});
+        }
+      }
+      if (!before) {
+        node.animate([{opacity:0},{opacity:1}],{duration:280,easing:'ease-out'});
+        node.querySelector('.edge').animate([{clipPath:'inset(-5px 100% -5px 0)'},{clipPath:'inset(-5px 0 -5px 0)'}],{duration:260,easing:queueEase});
+        node.querySelector('.in').animate([{scale:0},{scale:1}],{duration:220,delay:90,fill:'backwards'});
+      }
+      if (promote) {
+        if (!mobile) {
+          const width = node.offsetWidth;
+          node.sizeAnim = node.animate([{width:before.width+'px',marginRight:(width-before.width)+'px'},
+            {width:width+'px',marginRight:'0px'}],{duration:380,easing:queueEase});
+        }
+        node.querySelector('.marker').animate([{width:'18px',height:'18px',margin:'0',background:'var(--ink)'},{}],
+          {duration:340,easing:queueEase});
+        const flow = node.querySelector('.signal').getAnimations().find(a => a.animationName === 'queueFlow');
+        if (flow) flow.updatePlaybackRate(1.85);
+      }
+      if (ignite) node.animate([{}, {boxShadow:'0 0 0 5px color-mix(in srgb,var(--accent) 25%,transparent)',offset:.35},{}],540);
+    });
+  }
+  syncScroll();
+}
+
+function renderQueues(d) {
+  for (const g of d.gates) {
+    if (!queueLanes.has(g.kind)) queueLanes.set(g.kind,queueLane(g.kind));
+    renderQueue(queueLanes.get(g.kind),g,d.jobs.filter(j => j.kind === g.kind),
+      d.waiters.filter(w => w.kind === g.kind).sort((a,b) => b.age_s-a.age_s));
+  }
+}
+
+function settleQueues() {
+  for (const {lane,track} of queueLanes.values()) {
+    lane.classList.add('settle');
+    for (const anim of lane.getAnimations({subtree:true}))
+      if (anim.effect.getTiming().iterations !== Infinity) anim.cancel();
+    track.querySelectorAll('.leaving').forEach(node => node.remove());
+    if (!document.hidden) requestAnimationFrame(() => requestAnimationFrame(() => lane.classList.remove('settle')));
+  }
+}
+document.addEventListener('visibilitychange',settleQueues);
+queueMobile.addEventListener('change',settleQueues);
+matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change',settleQueues);
+
+const values = new Map();
+function roll(id,value){
+  const next=String(value), prev=values.get(id)||'';
+  values.set(id,next);
+  if(still.matches || prev===next) return esc(next);
+  return `<span class="counter" aria-label="${esc(next)}">${[...next].map((c,i)=>{
+    const from=prev[prev.length-next.length+i] || '0';
+    return /[0-9]/.test(c)&&from!==c ? `<span class="digit" aria-hidden="true"><span style="animation-delay:${i*35}ms">${esc(c)}<br>${esc(from)}</span></span>` : esc(c);
+  }).join('')}</span>`;
+}
+
+let seenJobs = new Set();
+function renderThreads(d) {
+  const currentJobs = new Set();
+  const now = d.t, hourAgo = now - 3600, by = {};
+  const get = x => by[who(x)] ??= {name: who(x), jobs: [], waits: [], ctrs: [], past: [], last: 0};
+  d.jobs.forEach(j => get(j).jobs.push(j));
+  d.waiters.forEach(w => get(w).waits.push(w));
+  (d.docker || []).forEach(c => get({owner: c.owner, what: c.name}).ctrs.push(c));
+  d.activity.forEach(iv => { const t = get(iv); t.last = Math.max(t.last, iv.end); if (iv.end >= hourAgo && iv.type !== 'container') t.past.push(iv); });
+  const order = t => t.jobs.length ? 0 : t.waits.length ? 1 : t.ctrs.length ? 2 : 3;
+  const list = Object.values(by).sort((a, b) => order(a) - order(b) || b.last - a.last);
+  $('threads').innerHTML = list.map(t => {
+    let st, line;
+    if (t.jobs.length) {
+      const j = t.jobs[0];
+      st = j.via === 'bypass' ? pill('warn', `${label(j.kind)} · bypass`) : pill('run', `${label(j.kind)} running`);
+      line = `<span class="mono">${esc(j.what)}</span> <span class="muted">· ${dur(j.age_s)}</span>`;
+    } else if (t.waits.length) {
+      const w = t.waits[0], pos = d.waiters.filter(x => x.kind === w.kind && x.age_s > w.age_s).length + 1;
+      st = pill('warn', `${label(w.kind)} queue · #${pos}`);
+      line = `waiting for ${dur(w.age_s)}`;
+    } else if (t.ctrs.length) {
+      st = pill('idle', 'Containers up'); line = '<span class="muted">no heavy job</span>';
+    } else {
+      st = pill('idle', 'Idle'); line = `<span class="muted">last active at ${hm(t.last)}</span>`;
+    }
+    const jobs = t.past.filter(iv => iv.type === 'job'), waits = t.past.filter(iv => iv.type === 'wait');
+    const busy = jobs.reduce((s, iv) => s + Math.min(iv.end, now) - Math.max(iv.start, hourAgo), 0);
+    const waited = waits.reduce((s, iv) => s + iv.end - Math.max(iv.start, hourAgo), 0);
+    const bypass = jobs.filter(iv => iv.via === 'bypass').length;
+    // Keep a short strip of ten-second slices for each recent activity.
+    const slices=t.past.sort((a,b)=>a.start-b.start).flatMap(iv=>{
+      const n=Math.max(1,Math.ceil((iv.end-iv.start)/10));
+      return Array.from({length:Math.min(10,n)},(_,i)=>({iv,part:Math.max(0,n-10)+i,n}));
+    }).slice(-32);
+    return `<div class="card thread ${t.jobs.length||t.waits.length?'':'resting'}">
+      <div class="top"><span class="name" title="${esc(t.name)}">${esc(t.name)}</span>${st}</div>
+      <div class="now">${line}</div>
+      ${t.ctrs.length ? `<div class="ctr">Docker · ${t.ctrs.map(c => esc(c.name)).join(', ')}</div>` : ''}
+      <div class="segments"><div class="strip">${slices.map(({iv,part,n},index)=>{
+        const wait = iv.type === 'wait', outside = iv.via === 'bypass';
+        const text = [label(iv.kind),wait ? 'waiting' : outside ? 'bypass' : 'queued',hm(iv.start),dur(iv.end-iv.start),iv.what].filter(Boolean).join(' · ');
+        const id=JSON.stringify([t.name,iv.start,iv.kind,iv.type,iv.what,part]);
+        currentJobs.add(id);
+        const fresh=!seenJobs.has(id);
+        return `<i style="animation-delay:${fresh?(seenJobs.size?0:index*46):0}ms" class="${fresh?'new':''} ${iv.open&&part===n-1?'active':''} ${wait?'wait':outside?'outside':''}" title="${esc(text)}" role="img" aria-label="${esc(text)}"></i>`;
+      }).join('')}${t.waits.length||t.jobs.length?'<i class="pending" title="Pending"></i>'.repeat(3):''}</div><span class="mono">${roll('busy:'+t.name,dur(busy))} of compute</span></div>
+      <div class="stats"><span><b>${jobs.length-bypass}</b>queued</span>
+        <span><b>${dur(waited)}</b>waiting</span>${bypass ? `<span style="color:var(--warn)"><b style="color:var(--warn)">${bypass}</b>bypass</span>` : ''}</div>
+    </div>`;
+  }).join('') || '<div class="empty">No active threads.</div>';
+  seenJobs=currentJobs;
+}
+
+function renderTimeline(d) {
+  const t1 = d.t, t0 = t1 - rangeH * 3600;
+  const ivs = d.activity.filter(iv => iv.end >= t0);
+  const lanes = {};
+  ivs.forEach(iv => { (lanes[who(iv)] ??= {name: who(iv), items: [], last: 0}).items.push(iv); lanes[who(iv)].last = Math.max(lanes[who(iv)].last, iv.end); });
+  const rows = Object.values(lanes).sort((a, b) => b.last - a.last);
+  if (!rows.length) { $('tl-body').innerHTML = '<div class="empty">Nothing in this period. History fills in from the moment the dashboard starts.</div>'; return; }
+  const W = 1200, L = 150, R = 12, LH = 40, TOP = 6, AX = 22, H = TOP + rows.length * LH + AX;
+  const x = t => L + (Math.max(t, t0) - t0) / (t1 - t0) * (W - L - R);
+  const step = rangeH === 1 ? 600 : 1800, first = Math.ceil(t0 / step) * step;
+  const kinds = [...new Set(ivs.map(iv => iv.kind))];
+  let s = `<defs>${kinds.map((k, i) => `<pattern id="h-${i}" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="5" height="5" fill="var(--card)"/><line x1="0" y1="0" x2="0" y2="5" stroke="${esc(kcolor(k))}" stroke-width="2" opacity=".55"/></pattern>`).join('')}</defs>`;
+  for (let t = first; t <= t1; t += step)
+    s += `<line x1="${x(t)}" x2="${x(t)}" y1="${TOP}" y2="${H - AX}" stroke="var(--grid)"/><text x="${x(t)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="var(--ink-3)">${hm(t)}</text>`;
+  s += `<line x1="${x(t1)}" x2="${x(t1)}" y1="${TOP}" y2="${H - AX}" stroke="var(--ink-3)" stroke-dasharray="2 3"/>`;
+  const items = [];
+  rows.forEach((r, i) => {
+    const y = TOP + i * LH, mid = y + LH / 2;
+    s += `<line x1="0" x2="${W}" y1="${y + LH}" y2="${y + LH}" stroke="var(--line)"/>
+      <text x="0" y="${mid + 4}" font-size="13" font-weight="600" fill="var(--ink)">${esc(r.name.length > 20 ? r.name.slice(0, 19) + '…' : r.name)}</text>`;
+    const order = {container: 0, wait: 1, job: 2};
+    r.items.sort((a, b) => order[a.type] - order[b.type]).forEach(iv => {
+      const xa = x(iv.start), xb = Math.max(x(iv.end), xa + 3), id = items.push(iv) - 1;
+      if (iv.type === 'container')
+        s += `<rect data-i="${id}" x="${xa}" y="${mid + 9}" width="${xb - xa}" height="4" rx="2" fill="${esc(kcolor('docker'))}" opacity=".8"/>`;
+      else if (iv.type === 'wait')
+        s += `<rect data-i="${id}" x="${xa}" y="${mid - 8}" width="${xb - xa}" height="16" rx="4" fill="url(#h-${kinds.indexOf(iv.kind)})" stroke="${esc(kcolor(iv.kind))}" stroke-dasharray="3 2" opacity=".9"/>`;
+      else
+        s += `<rect data-i="${id}" x="${xa}" y="${mid - 8}" width="${xb - xa}" height="16" rx="4" fill="${esc(kcolor(iv.kind))}"
+                ${iv.via === 'bypass' ? 'stroke="var(--warn)" stroke-width="2.5"' : 'stroke="var(--card)" stroke-width="1"'}/>`;
+    });
+  });
+  $('tl-body').innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Thread activity">${s}</svg><div class="tip"></div>`;
+  const svg = $('tl-body').querySelector('svg'), tip = $('tl-body').querySelector('.tip');
+  svg.addEventListener('mousemove', ev => {
+    const i = ev.target.dataset?.i;
+    if (i == null) { tip.style.opacity = 0; return; }
+    const iv = items[i], end = iv.open ? 'running' : hms(iv.end);
+    const what = iv.type === 'wait' ? `Waiting in ${esc(label(iv.kind))} queue` : iv.type === 'container' ? `Container ${esc(iv.what)}` : esc(iv.what);
+    const extra = iv.type === 'job' ? `<br>${iv.via === 'queue' ? `through the queue${iv.waited ? ` after a ${dur(iv.waited)} wait` : ''}` : '⚠ bypassed the queue'}` : '';
+    tip.innerHTML = `<b>${esc(who(iv))}</b> · ${what}<br>${hms(iv.start)} → ${end} · ${dur(iv.end - iv.start)}${extra}`;
+    const box = $('timeline').getBoundingClientRect();
+    tip.style.left = `${Math.max(0,Math.min(ev.clientX - box.left + 12, box.width - tip.offsetWidth))}px`; tip.style.top = `${ev.clientY - box.top + 14}px`; tip.style.opacity = 1;
+  });
+  svg.addEventListener('mouseleave', () => tip.style.opacity = 0);
+}
+
+function renderDone(d) {
+  const jobs = d.activity.filter(iv => iv.type === 'job' && !iv.open).sort((a, b) => b.end - a.end).slice(0, 15);
+  $('done').innerHTML = table([
+    {h: 'End', w: 70, f: iv => `<span class="muted">${hm(iv.end)}</span>`},
+    {h: 'Thread', w: 130, f: iv => `<span class="owner">${esc(who(iv))}</span>`},
+    {h: 'Queue', w: 100, f: iv => `<span class="tag">${kdot(iv.kind)}${esc(label(iv.kind))}</span>`},
+    {h: 'Command', cls: 'ellipsis', f: iv => `<span class="mono" title="${esc(iv.what)}">${esc(iv.what)}</span>`},
+    {h: 'Duration', cls: 'num', w: 80, f: iv => dur(iv.end - iv.start)},
+    {h: 'Waited', cls: 'num', w: 110, f: iv => iv.via === 'queue' ? dur(iv.waited || 0) : '–'},
+    {h: 'Route', w: 100, f: iv => iv.via === 'queue' ? pill('good', 'queued') : pill('warn', 'bypass')},
+  ], jobs, 'No finished jobs since the dashboard started.');
+}
+
+
+// One series, one axis; the dashed line is the heavy-gate limit.
+function chart(el, hist, key, limit, fmt) {
+  const block=key==='load' && data.gates.find(g=>g.blocked);
+  const quiet=key==='load' && data.quiet;
+  let hold=el.querySelector('.hold');
+  if((block||quiet)&&hist.length>1){
+    if(!hold){
+      hold=document.createElement('div');hold.className='hold';el.append(hold);
+    }
+    hold.innerHTML=quiet?`<b>Ⅱ Measuring</b><span>Ends in ${dur(quiet.until-data.t)}</span>`:
+      `<b>Ⅱ ${esc(label(block.kind))} blocked</b><span>${esc(block.blocked)}</span>`;
+  } else {hold?.remove();hold=null}
+  const W = Math.max(250,el.clientWidth-2*parseFloat(getComputedStyle(el).paddingLeft)), H = 160, L = 6, R = 48+(hold?hold.offsetWidth:0), T = 12, B = 25;
+  el.querySelector('.chart-head').innerHTML = `<h3>${key==='load'?'Load · 1 min':'Swap · MB'}</h3><span><i class="band-key"></i> Queue blocked · ▲ Gave up · △ Bypass</span><b>Limit ${fmt(limit)}</b>`;
+  const pts = hist.map(h => [h.t, h[key]]);
+  if (pts.length < 2) { el.querySelector('svg')?.remove(); el.querySelector('.tip')?.remove(); el.querySelector('.empty')?.remove(); el.insertAdjacentHTML('beforeend', '<div class="empty">collecting…</div>'); return; }
+  const t0 = pts[0][0], t1 = pts[pts.length-1][0];
+  // Never interrupt the initial 2.4 s sweep animation on early SSE pushes, and skip rebuilds when history hasn't changed.
+  if (el.introUntil && performance.now() < el.introUntil) return;
+  if (el.lastSample === t1 && el.lastW === W && el.lastHold === Boolean(hold) && el.querySelector('svg')) return;
+  el.lastW = W; el.lastHold = Boolean(hold);
+  el.querySelector('svg')?.remove(); el.querySelector('.tip')?.remove(); el.querySelector('.empty')?.remove();
+  const allMax = Math.max(...pts.map(p => p[1]));
+  const logY = allMax > limit * 1.5;
+  const raw = Math.max(limit * 1.2, allMax) / 4, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map(m => m * mag).find(s => s >= raw), ymax = step * 4;
+  // Log time axis: the oldest sample on the left, the last minutes stretched out on the right.
+  const A = 60, span = Math.max(1, t1 - t0), lnSpan = Math.log1p(span / A);
+  // the axis is anchored on its newest time: when a sample arrives, the update animation slides that anchor
+  const xAt = te => { const ln = Math.log1p(Math.max(1, te - t0) / A); return t => L + (1 - Math.log1p(Math.max(0, te - t) / A) / ln) * (W - L - R); };
+  const x = xAt(t1);
+  const tAt = px => t1 - A * Math.expm1((1 - (px - L) / (W - L - R)) * lnSpan);
+  const ago = a => a === 0 ? 'now' : a < 3600 ? `−${a / 60} min` : `−${a / 3600} h`;
+  // the first gap is wider: 'now' is right-aligned
+  const ticks = [0, 60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600].filter(a => a < span * .9)
+    .reduce((kept, a) => { const px = x(t1 - a); if (!kept.length || kept.at(-1).px - px >= (kept.length === 1 ? 95 : 56)) kept.push({a, px}); return kept; }, []);
+  // Soft-log Y when big spikes exist: 0..limit keeps ~50% of height so small variations stay legible while every peak fits intact.
+  const K = limit * 0.45, lnY = Math.log1p(ymax / K);
+  const y = v => T + (1 - (logY ? Math.log1p(Math.max(0, v) / K) / lnY : v / ymax)) * (H - T - B);
+  const yTicks = logY
+    ? [0, limit / 2, limit, limit * 2, limit * 4, ymax].filter((v, i, a) => v <= ymax && a.indexOf(v) === i)
+        .reduce((kept, v) => { if (!kept.length || Math.abs(y(v) - y(kept.at(-1))) >= 18) kept.push(v); return kept; }, [])
+    : [0, 1, 2, 3, 4].map(k => k * step);
+  const overflow = false;
+  const peakTime = t0, peakValue = allMax, peakLeft = false;
+  const path = (ps, xf) => ps.map((p, i) => `${i ? 'L' : 'M'}${xf(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join('');
+  const line = path(pts, x);
+  const previousEnd=el.lastSample;
+  el.lastSample=t1;
+  const startIndex=previousEnd==null?0:pts.findIndex(p=>p[0]>=previousEnd);
+  const animate=!still.matches && !document.hidden && startIndex>=0 && startIndex<pts.length-1;
+  const markers = [
+    ...data.events.filter(e=>e.event==='gave-up'||e.event==='bypass').map(e=>[e.t,e.event==='gave-up']),
+    ...data.activity.filter(iv=>iv.type==='job'&&iv.via==='bypass').map(iv=>[iv.start,false])
+  ].filter(([t])=>t>=t0&&t<=t1);
+  const endY = y(pts.at(-1)[1]);
+  // runs of samples during which a gate refused jobs (load, memory, swap or a measurement window)
+  const bands = [];
+  hist.forEach((h, i) => { if (!h.blocked) return; const prev = hist[i-1]?.t ?? h.t;
+    if (bands.length && bands.at(-1)[1] === prev) bands.at(-1)[1] = h.t; else bands.push([prev, h.t]); });
+  const gradSpan = Math.max(1, y(0) - T);
+  const stopCalm = Math.max(0, Math.min(1, (y(0) - y(limit * 0.65)) / gradSpan));
+  const stopWarn = Math.max(stopCalm, Math.min(1, (y(0) - y(limit)) / gradSpan));
+  const stopCrit = Math.max(stopWarn, Math.min(1, (y(0) - y(Math.min(ymax, limit * 2.5))) / gradSpan));
+  const svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="History since start">
+    <defs>
+      <pattern id="dots-${key}" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".8" fill="var(--stipple)"/></pattern>
+      <linearGradient id="stroke-${key}" gradientUnits="userSpaceOnUse" x1="0" y1="${y(0)}" x2="0" y2="${T}">
+        <stop offset="0%" stop-color="var(--series)"/>
+        <stop offset="${(stopCalm*100).toFixed(1)}%" stop-color="var(--series)"/>
+        <stop offset="${(stopWarn*100).toFixed(1)}%" stop-color="var(--warn)"/>
+        <stop offset="${(stopCrit*100).toFixed(1)}%" stop-color="var(--crit)"/>
+        <stop offset="100%" stop-color="var(--crit)"/>
+      </linearGradient>
+    </defs>
+    <rect x="${L}" y="${y(limit)}" width="${W-L-R}" height="${y(0)-y(limit)}" fill="var(--series)" opacity=".04"/>
+    ${yTicks.map(v=>`<path d="M${L} ${y(v)}H${W-R}" stroke="var(--grid)" stroke-dasharray="2 4"/>
+      <text x="${W-R+42}" y="${y(v)+4}" text-anchor="end" font-size="11" fill="var(--ink-3)">${fmt(v)}</text>`).join('')}
+    <path d="M${L} ${y(limit)}H${W-R}" stroke="var(--warn)" stroke-dasharray="5 5" opacity=".8"/>
+    ${bands.map(([a,b])=>`<rect x="${x(a)}" y="${T}" width="${Math.max(2,x(b)-x(a))}" height="${y(0)-T}" fill="var(--crit)" opacity=".1"><title>Queue blocked · ${hm(a)}–${hm(b)}</title></rect>`).join('')}
+    <defs>
+      <clipPath id="reveal-${key}"><rect y="${T}" width="${W}" height="${H-T}"/></clipPath>
+      ${overflow ? `<linearGradient id="fade-${key}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${T}" y2="${T+12}">
+        <stop stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="white"/>
+      </linearGradient>
+      <mask id="edge-${key}" maskUnits="userSpaceOnUse" x="0" y="${T}" width="${W}" height="${H-T}">
+        <rect y="${T}" width="${W}" height="${H-T}" fill="url(#fade-${key})"/>
+      </mask>` : ''}
+    </defs>
+    <g class="trace" clip-path="url(#reveal-${key})" ${overflow ? `mask="url(#edge-${key})"` : ''}>
+    <path class="area" d="${line}L${x(t1)},${y(0)}L${x(t0)},${y(0)}Z" fill="${key==='load'?'url(#dots-load)':'var(--swap-fill)'}"/>
+    <path class="stroke" d="${line}" fill="none" stroke="url(#stroke-${key})" stroke-width="1.8" stroke-linejoin="round"/>
+    </g>
+    <g class="head">
+    <path d="M${W-R} ${T}V${y(0)}" stroke="var(--rule)"/>
+    <circle cx="${W-R}" cy="${endY}" r="9" stroke="url(#stroke-${key})" fill="none" opacity=".5"/>
+    <circle cx="${W-R}" cy="${endY}" r="4" fill="var(--head-fill)" stroke="url(#stroke-${key})" stroke-width="1.6"/>
+    </g>
+    ${markers.filter(([,fail])=>fail).map(([t,fail])=>`<g style="animation-delay:${previousEnd==null?2400*(x(t)-L)/Math.max(1,W-L-R):0}ms" class="${animate && (previousEnd==null||t>previousEnd)?'drop':''}">
+      <path d="M${x(t)} ${T}V${y(0)}" stroke="var(--tick)" opacity=".8"/>
+      <rect x="${x(t)-2}" y="${T-2}" width="4" height="4" fill="var(--tick)"/>
+      <title>Gave up (waited too long) · ${hms(t)}</title></g>`).join('')}
+    ${markers.map(([t,fail])=>`<path d="M${x(t)} ${y(0)-7}l-4 7h8Z" stroke="${fail?'var(--crit)':'var(--warn)'}" fill="${fail?'var(--crit)':'var(--tri-fill)'}"><title>${fail?'Gave up':'Job bypassed the queue'} · ${hms(t)}</title></path>`).join('')}
+    ${overflow ? `<g class="peak" transform="translate(${x(peakTime)} ${T-15})">
+      <path d="M-3 2L0 -1L3 2" fill="none" stroke="var(--ink-2)" stroke-width="1.5" stroke-linejoin="round"/>
+      <text x="${peakLeft?-7:7}" y="4" text-anchor="${peakLeft?'end':'start'}" font-size="11" font-weight="600" fill="var(--ink-2)">${fmt(peakValue)}</text>
+      <title>Off-scale peak · ${hm(peakTime)} · ${fmt(peakValue)}</title>
+    </g>` : ''}
+    ${ticks.map(({a,px})=>`${a?`<path d="M${px} ${T}V${y(0)}" stroke="var(--grid)" stroke-dasharray="1 3" opacity=".7"/>`:''}
+      <text x="${px}" y="${H-4}" font-size="11" text-anchor="${a?'middle':'end'}" fill="var(--ink-3)">${ago(a)}</text>`).join('')}
+    ${x(t0)<(ticks.at(-1)?.px??W)-60?`<text x="${L}" y="${H-4}" font-size="11" text-anchor="start" fill="var(--ink-3)">${hm(t0)}</text>`:''}
+    <line class="cross" y1="${T}" y2="${H-B}" stroke="var(--ink-3)" opacity="0"/>
+    <circle class="dot" r="4" fill="var(--series)" stroke="var(--card)" stroke-width="2" opacity="0"/>
+</svg>`;
+  el.insertAdjacentHTML('beforeend', svg + '<div class="tip"></div>');
+  const s = el.querySelector('svg'), tip = el.querySelector('.tip'), cross = s.querySelector('.cross'), dot = s.querySelector('.dot');
+  if(animate){
+    const mask=s.querySelector('clipPath rect'),head=s.querySelector('.head'),circles=head.querySelectorAll('circle');
+    const peak=s.querySelector('.peak'),area=s.querySelector('.area'),stroke=s.querySelector('.stroke');
+    const begin=performance.now(), first=pts[startIndex][0], intro=previousEnd==null;
+    if (intro) el.introUntil = begin + 2450;
+    function valueAt(t, project = time => time){
+      let k=0;
+      while(k<pts.length-2 && pts[k+1][0]<t) k++;
+      const [a,v]=pts[k], [b,w]=pts[k+1];
+      const fraction=(project(t)-project(a))/Math.max(.001,project(b)-project(a));
+      return v+(w-v)*Math.min(1,Math.max(0,fraction));
+    }
+    function moveHead(v){
+      const cy=y(v);
+      circles.forEach(c=>c.setAttribute('cy',cy));
+      // Fade the moving head as it exits, leaving the peak label unobstructed.
+      if(overflow) head.style.opacity=Math.min(1,Math.max(0,1+(cy-T)/5));
+    }
+    function advance(ms){
+      if(!s.isConnected)return;
+      const progress=still.matches?1:Math.min(1,Math.max(0,(ms-begin)/(intro?2400:600)));
+      if(intro){
+        // Constant drawing speed through the history, easing only near the end; the head runs along the line.
+        const sweep=progress<.9?progress:progress+100*(progress-.9)**2*(1-progress);
+        const t=first+(t1-first)*sweep, px=x(t);
+        mask.setAttribute('width',px+.1);
+        head.setAttribute('transform',`translate(${px-x(t1)} 0)`);
+        moveHead(valueAt(t,x));
+        if(peak) peak.style.opacity=Math.min(1,Math.max(0,(t-peakTime)/Math.max(1,span*.04)));
+      } else {
+        // Slide the axis' newest time from the previous sample to the new one: the line always ends at the head.
+        const te=previousEnd+(t1-previousEnd)*(1-(1-progress)**3), xe=xAt(te), ve=valueAt(te);
+        const ps=[...pts.filter(p=>p[0]<te),[te,ve]], d=path(ps,xe);
+        stroke.setAttribute('d',d);
+        area.setAttribute('d',`${d}L${xe(te)},${y(0)}L${xe(t0)},${y(0)}Z`);
+        moveHead(ve);
+        if(peak) peak.setAttribute('transform',`translate(${xe(peakTime)} ${T-15})`);
+      }
+      if(progress<1)requestAnimationFrame(advance);
+    }
+    advance(begin);
+  }
+  s.addEventListener('mousemove', ev => {
+    const r = s.getBoundingClientRect(), t = tAt((ev.clientX - r.left) / r.width * W);
+    let i = 0; while (i < pts.length - 1 && pts[i+1][0] <= t) i++;
+    if (i+1 < pts.length && t-pts[i][0] > pts[i+1][0]-t) i++;
+    const [pt, pv] = pts[i], px = x(pt), py = Math.max(T, y(pv));
+    cross.setAttribute('x1', px); cross.setAttribute('x2', px); cross.setAttribute('opacity', 1);
+    dot.setAttribute('cx', px); dot.setAttribute('cy', py); dot.setAttribute('opacity', 1);
+    const er = el.getBoundingClientRect(), near = (a, b) => Math.abs(x(a) - x(b)) < 6;
+    const notes = [hist[i]?.blocked ? 'queue blocked' : '',
+      markers.some(([m, f]) => f && near(m, pt)) ? 'gave up' : '', markers.some(([m, f]) => !f && near(m, pt)) ? 'bypass' : ''].filter(Boolean);
+    tip.innerHTML = `${hms(pt)} · <b>${fmt(pv)}</b>${notes.length ? ` · ${notes.join(' · ')}` : ''}`;
+    const tx = r.left - er.left + px / W * r.width, ty = r.top - er.top + py / H * r.height;
+    tip.style.left = `${Math.max(tip.offsetWidth / 2 + 4, Math.min(el.clientWidth - tip.offsetWidth / 2 - 4, tx))}px`;
+    tip.style.top = `${ty}px`;
+    tip.style.transform = py < T + 40 || ty < 44 ? 'translate(-50%, 16px)' : 'translate(-50%, -130%)';
+    tip.style.opacity = 1;
+  });
+  s.addEventListener('mouseleave', () => { tip.style.opacity = 0; cross.setAttribute('opacity', 0); dot.setAttribute('opacity', 0); });
+}
+
+// A phase clock keeps the worker on the same path as the pace changes.
+const room = $('room'), pen = room.getContext('2d',{alpha:false});
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const forced = new URLSearchParams(location.search).get('tier');
+const levels = ['calm','active','busy','saturated','critical'];
+let tier = -1, heat = 0, queueSize = 0, phase = 0, clock = 0, previous = 0, raf = 0;
+const sysLight = matchMedia('(prefers-color-scheme: light)');
+const lightMode = () => { const t = document.documentElement.dataset.theme; return t ? t === 'light' : sysLight.matches; };
+const THEMES = {auto: 'Theme: auto', light: 'Theme: light', dark: 'Theme: dark'};
+function applyTheme(t) {
+  if (t === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  localStorage.setItem('lb-theme', t);
+  $('theme').textContent = THEMES[t];
+  $('theme').setAttribute('aria-label', `${THEMES[t]} (change)`);
+  if (tier >= 0) workshop();  // the canvas has no CSS colors: redraw it
+}
+$('theme').onclick = () => { const k = Object.keys(THEMES); applyTheme(k[(k.indexOf(localStorage.getItem('lb-theme') || 'auto') + 1) % k.length]); };
+sysLight.addEventListener('change', () => { if (tier >= 0) workshop(); });
+applyTheme(localStorage.getItem('lb-theme') || 'auto');
+function severity(d) {
+  const load = d.load[0]*10/Math.max(1,d.cores);
+  return Math.max(load>=90?4:load>=60?3:load>=30?2:load>=10?1:0,
+    d.memory.total_gb>0 && d.memory.used_gb>=.95*d.memory.total_gb?4:0,
+    d.swap.used>d.limits.swap_mb || d.pressure>=d.limits.pressure_crit?3:d.pressure>=d.limits.pressure_warn?2:0,
+    d.gates.some(g=>g.blocked)?2:0);
+}
+function updateRoom(d) {
+  const first = tier<0;
+  tier = /^[0-4]$/.test(forced) ? Number(forced) : severity(d);
+  queueSize = d.waiters.length;
+  $('overall').innerHTML = pill(['good','run','warn','crit','crit'][tier],`Level ${tier} · ${levels[tier]}`) +
+    `<span>${queueSize} queued</span>`;
+  if(first || still.matches) {heat=tier; resumeRoom()}
+}
+function resumeRoom(){
+  cancelAnimationFrame(raf);
+  previous=0;
+  if(document.hidden || tier<0) return;
+  if(still.matches) heat=tier;
+  workshop();
+  if(!still.matches) raf=requestAnimationFrame(frame);
+}
+function frame(ms){
+  raf=requestAnimationFrame(frame);
+  if(!previous) previous=ms;
+  const dt=(ms-previous)/1000;
+  // Render at up to 30 fps. Only elapsed time and heat drive the cycle.
+  if(dt<1/30-.0005) return;
+  previous=ms;
+  clock+=dt;
+  heat+=Math.sign(tier-heat)*Math.min(Math.abs(tier-heat),dt*2);
+  phase+=Math.min(.5,dt)*(.0625+.044*heat+.018*heat*heat);
+  workshop();
+}
+document.addEventListener('visibilitychange',resumeRoom);
+still.addEventListener('change',resumeRoom);
+
+function workshop(){
+  const hot=heat>=2.8, fire=heat>=3.8, moving=!still.matches;
+  const tick=Math.floor(phase*32), beat=tick%2;
+  const invert=fire && moving && clock%1.6>1.5;
+  const flip=invert!==lightMode(), ink=flip?'#000':'#fff', paper=flip?'#fff':'#000';
+  const round=Math.round;
+  function box(x,y,w=1,h=1,c=ink){
+    pen.fillStyle=c;pen.fillRect(round(x),round(y),w,h);
+  }
+  function line(a,b,x,y,c=ink){
+    const n=Math.max(Math.abs(x-a),Math.abs(y-b),1);
+    for(let i=0;i<=n;i++)box(a+(x-a)*i/n,b+(y-b)*i/n,1,1,c);
+  }
+  // Solid pixel faces with a one-pixel stepped edge.
+  function block(x,y,w,d,h,shade=0){
+    for(let i=-d;i<=w;i++){
+      const top=y+Math.abs(i>>1), edge=y+Math.min(w-(i>>1),d+(i>>1));
+      box(x+i,top,1,edge-top+h+1,paper);
+      if(shade && i<0 && i%shade===0) box(x+i,edge,1,h);
+      if(shade===1) box(x+i,top,1,edge-top);
+      box(x+i,top);box(x+i,edge);box(x+i,edge+h);
+      if(i===-d||i===w||i===w-d) box(x+i,edge,1,h+1);
+    }
+  }
+  box(0,0,160,82,paper);
+  pen.save();
+  if(hot&&moving)pen.translate(tick%5===1?1:0,tick%5===3?-1:0);
+  // Paving, loading dock and striped footings.
+  for(let j=0;j<12;j++) for(let i=0;i<16;i++){
+    const x=63+6*(i-j),y=15+3*(i+j);
+    if(y<78&&(i*7+j)%5) box(x,y);
+  }
+  block(93,26,52,48,4);
+  for(let i=0;i<45;i+=4) box(100+i,75-i/2,2,2);
+  block(97,16,36,32,20,3);
+  // Roller shutter and control panel.
+  for(let i=0;i<16;i++){
+    const y=40+(i>>1);
+    box(73+i,y,1,17,i===0||i===15?ink:paper);
+    const shutter=heat<.8?16:5;
+    for(let j=2;j<shutter;j+=3)box(73+i,y+j);
+    if(shutter===5)box(73+i,y+5,1,2);
+  }
+  box(90,45,2,18);
+  box(94,49,5,8);box(95,50,3,3,paper);box(96,54,1,1,paper);
+  block(82,60,10,8,2);
+  // Exhaust grille, turbine and inspection lights.
+  for(let i=0;i<8;i++)box(105+i*3,37-Math.floor(i*1.5),1,14);
+  for(let j=0;j<3;j++) box(124,37+j*4,5,2,j===tick%3?paper:ink);
+  block(97,12,40,36,4);
+  for(let i=0;i<32;i+=4)line(65+i,29+i/2,96+i,14+i/2);
+  block(104,19,16,12,3,1);
+  for(let i=0;i<5;i++)line(96+i*3,25+Math.floor(i*1.5),104+i*3,21+Math.floor(i*1.5),paper);
+  // Recessed fan on the outer face, below the eaves.
+  box(106,45,14,13,paper);
+  for(let i=0;i<48;i++){
+    const a=i*Math.PI/24;
+    box(113+6*Math.cos(a),51+6*Math.sin(a));
+    if(i%12===0){
+      const b=a+phase*7.68;
+      line(113,51,round(113+4*Math.cos(b)),round(51+4*Math.sin(b)));
+      box(112+4*Math.cos(b),50+4*Math.sin(b),2,2);
+    }
+  }
+  if(hot&&beat)line(61,30,101,50,paper);
+  // Chimney with masonry bands and rising steam.
+  block(89,9,8,8,15,2);block(89,7,10,10,2,1);
+  line(84,12,89,10,paper);line(89,10,94,12,paper);
+  for(let j=0;j<(hot?15:4);j++){
+    const age=(phase*(hot?44:32)+j*(hot?3:2))%(hot?48:32);
+    if(age>(hot?40:17))continue;
+    const size=hot?3+j%4:1+j%2;
+    box(88-age,7-age*(hot?.17:.38)+Math.sin(j+age*.5)*2,size,size);
+  }
+  function logs(x,y,count=3){
+    for(let j=0;j<count;j++){
+      const a=x+(j===2?3:j*6),b=y-(j===2?4:0);
+      for(let i=10;i>=0;i--)box(a+i,b-(i>>1),5,5,i%4?ink:paper);
+      box(a,b,5,5);box(a+1,b+1,3,3,paper);box(a+2,b+2);
+    }
+  }
+  // One shared cycle, with a shorter haul and a panel stop under overload.
+  const busy=heat>=1.8, working=heat>=.8;
+  const u=moving?phase%1:.58;
+  const pickup=hot?.25:.35, lift=pickup+.12, unload=hot?.62:.82;
+  const clamp=t=>Math.max(0,Math.min(1,t));
+  const feed=clamp((u-unload)/.11);
+  const puff=(u-unload-.08+1)%1;
+  if(working&&!fire&&puff<.09){
+    for(let j=0;j<5;j++)box(86-puff*175+j*2,6-puff*66+Math.sin(j*3),3,3);
+  }
+  const approach=clamp((u-pickup)/.12);
+  const pileLift=working&&!fire&&u>=pickup&&u<lift;
+  if(!pileLift || approach<.45) logs(130,61);
+  else logs(130,61,busy?1:2);
+
+  // End grain and a long highlight distinguish timber from the hard hat.
+  function timber(x,y){
+    const len=busy?18:14;
+    for(let i=0;i<(busy?2:1);i++){
+      const left=x-len/2+i*2, top=y-i*5;
+      box(left-1,top-1,len+2,7,paper);
+      box(left,top,len,5);box(left+1,top+1,3,3,paper);box(left+2,top+2);
+      box(left+6,top+1,len-8,1,paper);
+    }
+  }
+  function worker(x,y,left,pose,stride=0,bend=0){
+    pen.save();pen.translate(round(x),round(y));pen.scale(left?-1:1,1);
+    const run=pose==='panic', walking=run||pose==='walk'||pose==='haul';
+    const swing=walking?round(3*Math.sin(stride)):0;
+    const bob=walking?round(Math.abs(Math.cos(stride))):0;
+    const seated=pose==='rest', waving=pose==='wave'||run;
+    const dy=bend+bob;
+    // Clear the background around the silhouette, including raised gloves.
+    box(-6,-20+dy,13,16,paper);
+    box(-6,-6,13,7,paper);
+    if(seated){
+      box(-6,-7,7,7);box(-5,-6,5,5,paper);
+      box(0,-6,6,3);box(4,-4,2,4);box(4,-2,4,2);
+    }else{
+      for(const side of [-1,1]){
+        const foot=side*(1+Math.abs(swing)),rise=side*swing<0?1:0;
+        line(side,-5,foot,-2-rise);box(foot-1,-2-rise,4,2);
+      }
+    }
+    pen.translate(0,dy);
+    box(-4,-10,8,7);box(-2,-8,4,4,paper);
+    box(-4,-15,9,6);box(-2,-13,7,4,paper);
+    if(run)box(1,-10,2,2);
+    if(!seated||clock%5<4.8){box(0,-12);box(3,-12)}
+    box(-5,-17,10,4);box(-3,-19,6,2);box(-5,-14,12);
+    box(-3,-16,1,2,paper);
+    function arm(side,gx,gy){
+      const sx=side*4;
+      for(let i=-1;i<=2;i++)line(sx+i*side,-8,gx+i*side,gy,paper);
+      box(gx-2,gy-2,5,5,paper);
+      line(sx,-8,gx,gy);line(sx+side,-8,gx+side,gy);
+      box(gx-1,gy-1,3,3);
+    }
+    if(pose==='haul'||waving){
+      for(const side of [-1,1])arm(side,side*7,waving?-14+round(3*Math.sin(stride+side)):-20);
+    }else if(seated){
+      const sip=clock%8>6?-3:0;
+      arm(1,6,-6+sip);box(6,-10+sip,7,6,paper);box(7,-9+sip,4,4);
+      box(11,-9+sip,2,4);box(11,-8+sip,1,2,paper);
+      for(let i=0;i<3;i++){
+        const age=(clock*2+i*3)%9;
+        box(9+Math.sin(age),-11-age+sip);
+      }
+    }else if(pose==='lift'||pose==='feed'||pose==='panel'){
+      arm(1,8,pose==='lift'?-5:pose==='panel'?-12+round(2*Math.sin(stride)):-10);
+      box(1,-8,5,2);
+    }else{
+      arm(-1,-5-swing,-5);arm(1,5-swing,-5);
+    }
+    if(busy&&['walk','haul','lift','panel','feed'].includes(pose)){
+      for(let i=0;i<2;i++){
+        const age=(phase*36+i*5)%10;
+        const dx=-8-age*.45,dy=-17+age;
+        box(dx-1,dy-1,4,5,paper);box(dx,dy,1,2);box(dx,dy+2,2,2);
+      }
+    }
+    pen.restore();
+  }
+  if(fire){
+    // Separate lanes curve around the roof, side walls and foreground.
+    const lanes=[
+      [[7,41],[32,25],[57,27],[38,44]],
+      [[120,20],[145,24],[150,43],[139,27]],
+      [[53,52],[22,62],[9,49],[31,39]],
+      [[147,73],[110,78],[79,66],[118,64]],
+      [[14,78],[54,65],[96,79],[49,78]],
+      [[147,47],[135,61],[149,78],[150,60]]
+    ];
+    lanes.forEach((path,i)=>{
+      const t=(phase*(.68+i*.061)+i*.37)%4, k=Math.floor(t);
+      const [x,y]=path[k], [a,b]=path[(k+1)%4];
+      worker(x+(a-x)*(t-k),y+(b-y)*(t-k),a<x,'panic',phase*54+i);
+    });
+  }else{
+    if(busy)for(let j=Math.min(queueSize,4)-1;j>=0;j--){
+      const f=phase*(hot?29:12)+j*2;
+      worker(54-j*13+Math.sin(f),56-j*5-(hot?4:2)*Math.max(0,Math.sin(f)),false,hot?'wave':'wait',f);
+    }
+    if(!working){
+      worker(47,67,false,'rest',0,3+round(.6*Math.sin(phase*24)));
+    }else if(hot&&u>=.73){
+      const t=(u-.73)/.27;
+      const travel=clamp(t*3)-clamp((t-.67)*3);
+      worker(91-3*travel,69-5*travel,t<.33,t>.33&&t<.67?'panel':'walk',phase*72);
+      if(t>.33&&t<.67)box(95,50,3,3,beat?ink:paper);
+    }else if(u<pickup||u>=lift&&u<unload){
+      const loaded=u>=lift, t=loaded?1-(u-lift)/(unload-lift):u/pickup;
+      const x=91+31*t,y=69+8*Math.sin(t*Math.PI)+2*t;
+      worker(x,y,loaded,loaded?'haul':'walk',t*Math.PI*6);
+      if(loaded)timber(x,y-25);
+    }else if(pileLift){
+      const rise=clamp((approach-.45)/.55);
+      worker(122,71,false,rise>.6?'haul':'lift',0,round(4*Math.sin(approach*Math.PI)));
+      if(approach>=.45)timber(137-15*rise,59-13*rise);
+    }else{
+      worker(91,69,true,feed<.22?'haul':'feed',0,round(3*Math.sin(feed*Math.PI)));
+      if(feed<.76)timber(91-15*feed,44+12*feed);
+    }
+  }
+  if(hot)for(let i=0;i<16;i++){
+    const age=(phase*32+i*7)%23;
+    box(110+(i%2?1:-1)*age,29-age+i%4,1,2);
+  }
+  if(fire){
+    for(let i=0;i<38;i++){
+      const height=12+round(7*Math.sin(i*.52+tick*.6)+4*Math.sin(i*.2)+3*Math.sin(i*7+tick));
+      box(93+i,24+(i>>2)-height,1,height+4,paper);
+      for(let j=0;j<height;j++)if(j<height*.6||(i+j+tick)%2)box(93+i,26+(i>>2)-j);
+    }
+    for(let j=0;j<4;j++)box(50+(j*31+tick*7)%76,20+(tick*3+j*13)%45,12,1,j%2?ink:paper);
+  }
+  pen.restore();
+}
+
+function render(d) {
+  data = d; last = d.t;
+  const keys = JSON.stringify(d.queues);
+  if (keys !== renderLegend.keys) renderLegend(d.queues, keys);
+  $('err').innerHTML = d.quiet ? `<div class="card" style="margin-bottom:12px;border-color:var(--warn);background:var(--warn-bg)">
+    ${pill('warn', 'Measurement window')} <b>${esc(d.quiet.who)}</b> <span class="sub">· until ${hm(d.quiet.until)}: no new heavy job starts</span></div>` : '';
+  $('machine').textContent = `${d.cores} cores · ${d.memory.total_gb} GB`;
+  const [l1, l5, l15] = d.load, lim = d.limits;
+  updateRoom(d);
+  $('t-load').innerHTML = roll('load',num(l1,1));
+  const cpuTxt = d.cpu ? ` · CPU ${d.cpu.total}% (usr ${d.cpu.user}% · sys ${d.cpu.sys}%)` : '';
+  $('t-load-f').innerHTML = `5 min ${num(l5, 1)} · 15 min ${num(l15, 1)}${d.cpu && d.cpu.sys >= 35 ? `<span style="color:var(--warn);font-weight:600">${cpuTxt}</span>` : cpuTxt}`;
+  $('t-ram').innerHTML = `${num(d.memory.used_gb, 1)}<small> / ${d.memory.total_gb} GB</small>`;
+  $('t-swap').innerHTML = `${mb(d.swap.used)}<small> / ${mb(d.swap.total)}</small>`;
+  $('t-swap-f').textContent = `limit ${num(lim.swap_mb)} MB`;
+  $('t-press').innerHTML = d.pressure >= lim.pressure_crit ? pill('crit', 'Critical') : d.pressure >= lim.pressure_warn ? pill('warn', 'Warning') : pill('good', 'Normal');
+  $('t-press-f').textContent = d.os === 'darwin' ? 'macOS kernel level' : 'from available memory';
+  $('t-queue').innerHTML = `${roll('waiting',d.waiters.length)}<small> waiting</small>`;
+  const bypass = d.jobs.filter(j => j.via === 'bypass').length;
+  $('t-queue-f').innerHTML = `${roll('jobs',d.jobs.length)} job${d.jobs.length === 1 ? '' : 's'} running${bypass ? `, ${bypass} bypassing the queue` : ''}`;
+
+  renderQueues(d); renderThreads(d); renderTimeline(d); renderDone(d);
+  chart($('c-load'), d.history, 'load', lim.load, v => num(v, v % 1 ? 1 : 0));
+  chart($('c-swap'), d.history, 'swap', lim.swap_mb, v => num(v));
+
+  $('docker').innerHTML = d.docker === null ? '<div class="empty">Docker is not available.</div>' : table([
+    {h: 'Container', cls: 'ellipsis', f: c => `<span class="mono" title="${esc(c.image)}">${esc(c.name)}</span>`},
+    {h: 'Thread', w: 110, f: c => `<span class="owner">${esc(who({owner: c.owner, what: c.name}))}</span>`},
+    {h: 'Status', cls: 'ellipsis', w: 130, f: c => `<span class="muted">${esc(c.status)}</span>`},
+    {h: 'CPU', cls: 'num', w: 60, f: c => esc(c.cpu || '…')},
+    {h: 'RAM', cls: 'num', w: 76, f: c => esc(c.mem || '…')},
+  ], d.docker, 'No containers.');
+  $('top').innerHTML = table([
+    {h: 'Process', cls: 'ellipsis', f: p => `<span title="${esc(p.name)}">${esc(p.name)}</span>`},
+    {h: 'CPU', cls: 'num', w: 60, f: p => `${Math.round(p.cpu)} %`},
+    {h: 'RAM', cls: 'num', w: 76, f: p => mb(p.rss_mb)},
+  ], d.top_cpu, '');
+  const EV = {bypass: ['warn', 'bypass'], queued: ['warn', 'queued'], go: ['good', 'passed'], 'gave-up': ['crit', 'gave up'], note: ['idle', 'note']};
+  $('events').innerHTML = table([
+    {h: 'Time', w: 80, f: e => `<span class="muted">${hms(e.t)}</span>`},
+    {h: 'Event', w: 130, f: e => pill(...(EV[e.event] || ['idle', e.event]))},
+    {h: 'Detail', cls: 'ellipsis', f: e => e.kind === 'lb' ? `<span title="${esc(e.text)}">${esc(e.text)}</span>`
+        : `<span class="tag">${kdot(e.kind)}${esc(label(e.kind))}</span> <span class="owner">${esc(who(e))}</span>${e.waited_s != null ? ` <span class="muted">· waited ${dur(e.waited_s)}</span>` : ''}`},
+  ], d.events, 'Nothing yet: the log fills in every time a job goes through heavy-gate.');
+}
+
+// Timeline legend: one swatch per configured queue, then the shared marks.
+function renderLegend(queues, keys) {
+  renderLegend.keys = keys;
+  QUEUES = Object.fromEntries(queues.map(q => [q.key, q]));
+  $('legend').innerHTML = queues.filter(q => q.key !== 'docker').map(q => `<span>${kdot(q.key)}${esc(q.label)}</span>`).join('') +
+    `<span><i class="kdot" style="width:22px;border:1px dashed var(--ink-3);background:repeating-linear-gradient(45deg,var(--ink-3) 0 1.5px,transparent 1.5px 4px)"></i>waiting in the queue</span>` +
+    `<span><i class="kdot" style="background:${esc(kcolor('docker'))};height:4px"></i>Docker containers</span>` +
+    `<span><i class="kdot" style="background:transparent;border:2px solid var(--warn)"></i>bypassed the queue</span>`;
+}
+
+$('range').addEventListener('click', ev => {
+  const h = +ev.target.dataset.h; if (!h) return;
+  rangeH = h; [...$('range').children].forEach(b => b.classList.toggle('on', +b.dataset.h === h));
+  if (data) renderTimeline(data);
+});
+
+let es = null, sseLive = false;
+function connectStream() {
+  if (typeof EventSource === 'undefined') { poll(); setInterval(poll, 3000); return; }
+  es = new EventSource('/api/stream');
+  es.onopen = () => { sseLive = true; };
+  es.onmessage = ev => {
+    sseLive = true;
+    try { const d = JSON.parse(ev.data); if (d.t) render(d); } catch {}
+  };
+  es.onerror = () => {
+    sseLive = false;
+    if (es.readyState === EventSource.CLOSED) {
+      $('err').innerHTML = `<div class="card" style="margin-bottom:12px">${pill('crit', 'Server stopped')} <span class="sub">Restart: <span class="mono">lb-dashboard &amp;</span></span></div>`;
+    }
+  };
+}
+async function poll() {
+  try {
+    const d = await (await fetch('/api/state', {cache: 'no-store'})).json();
+    if (d.t) render(d);
+  } catch (e) {
+    $('err').innerHTML = `<div class="card" style="margin-bottom:12px">${pill('crit', 'Server stopped')} <span class="sub">Restart: <span class="mono">lb-dashboard &amp;</span></span></div>`;
+  }
+}
+setInterval(() => {
+  if (!last) return;
+  const age = Math.max(0, Math.round(Date.now() / 1000 - last));
+  $('updated').textContent = sseLive && age <= 3 ? 'live' : `updated ${age} s ago`;
+}, 1000);
+connectStream();
+</script>
+</body>
+</html>

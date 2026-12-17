@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""lb-dashboard [port]: live view of the heavy-gate load balancer (queues, heavy jobs, Docker, load, history).
+Serves http://127.0.0.1:8765 by default (dashboard.port in config.json). Queues, colors, labels and limits all
+come from config.json. Add a note to the event log: echo "$(date +%s) lb 0 note <text>" >> <state_dir>/events.log"""
+import json
+import os
+import re
+import select
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'lib'))
+from heavy_gate import config, core  # noqa: E402
+from heavy_gate.core import run  # noqa: E402
+
+CFG = config.load()
+GATE_DIR = config.state_dir(CFG)
+EVENTS = os.path.join(GATE_DIR, 'events.log')
+ACTIVITY = os.path.join(GATE_DIR, 'activity.jsonl')  # closed job/wait/container intervals, one JSON per line
+HISTORY = os.path.join(GATE_DIR, 'history.jsonl')    # one machine sample per line, kept 24 h across restarts
+KEEP_S = 24 * 3600
+WINDOW = 3 * 3600  # how far back the activity timeline goes
+CWD_OWNER = {}     # folder -> owner, learned from processes whose owner is known (for events and containers)
+
+# Optional T3 Code discovery: every T3 agent process carries T3CODE_THREAD_ID, and T3's database names threads.
+T3_DB = os.path.expanduser('~/.t3/userdata/statev2.sqlite')
+_threads = {'t': 0, 'rows': {}}
+_worktree_tid = {}
+AGENT_TID = {}  # agent pid -> its thread
+
+
+def t3_on():
+    return CFG.get('t3_discovery', True) and os.path.exists(T3_DB)
+
+
+def t3_query(sql, args=()):
+    db = sqlite3.connect(f'file:{T3_DB}?mode=ro', uri=True, timeout=2)
+    try:
+        return db.execute(sql, args).fetchall()
+    finally:
+        db.close()
+
+
+def t3_threads():
+    """thread id -> (root id, title), re-read from T3's database every 60 s."""
+    if t3_on() and time.time() - _threads['t'] > 60:
+        try:
+            q = t3_query("select thread_id, json_extract(payload_json, '$.lineage.rootThreadId'), title "
+                         "from orchestration_v2_projection_threads")
+            _threads['rows'] = {tid: (root or tid, title) for tid, root, title in q}
+        except sqlite3.Error:
+            pass  # T3 busy, moved or changed schema: keep the last good copy
+        _threads['t'] = time.time()
+    return _threads['rows']
+
+
+def thread_name(tid):
+    """A sub-agent is named after its root thread."""
+    rows = t3_threads()
+    root = rows.get(tid, (tid,))[0]
+    title = rows.get(root, (None, None))[1] or rows.get(tid, (None, None))[1]
+    return title[:40] if title else None
+
+
+def env_of(pid):
+    if core.IS_MAC:
+        return run(['ps', '-Eww', '-o', 'command=', '-p', str(pid)])
+    try:
+        with open(f'/proc/{pid}/environ', 'rb') as f:
+            return f.read().decode(errors='replace').replace('\0', ' ')
+    except OSError:
+        return ''
+
+
+def thread_of(pid, by_pid):
+    """The T3 thread of a process: the T3CODE_THREAD_ID of its nearest ancestor that has one."""
+    if not t3_on():
+        return None
+    for _ in range(10):
+        if pid in AGENT_TID:
+            return AGENT_TID[pid]
+        m = re.search(r'\bT3CODE_THREAD_ID=(\S+)', env_of(pid))
+        if m:
+            AGENT_TID[pid] = m.group(1)
+            return m.group(1)
+        r = by_pid.get(pid)
+        if not r or r['ppid'] <= 1:
+            return None
+        pid = r['ppid']
+    return None
+
+
+def owner(text):
+    for frag, name in (CFG.get('owners') or {}).items():
+        if text and frag in text:
+            return name
+    return None
+
+
+def place_owner(path):
+    """Owner of a folder, for what has no live process: owners map, learned folders, then a T3 worktree or scratch."""
+    path = path or ''
+    name = owner(path) or CWD_OWNER.get(path)
+    if name or not t3_on():
+        return name
+    m = re.search(r'\b(t3-[0-9a-f]{8}-[0-9a-f]+)\b', path)
+    if m:
+        wt = m.group(1)
+        if wt not in _worktree_tid:
+            try:
+                row = t3_query('select thread_id from orchestration_v2_projection_threads '
+                               'where payload_json like ? limit 1', (f'%{wt}%',))
+                _worktree_tid[wt] = row[0][0] if row else None
+            except sqlite3.Error:
+                return None
+        if _worktree_tid[wt]:
+            return thread_name(_worktree_tid[wt])
+    m = re.search(r'/scratch/[^/]*-([0-9a-f]{8})(?:/|$)', path)
+    if m:
+        tid = next((t for t in t3_threads() if t.endswith(m.group(1))), None)
+        if tid:
+            return thread_name(tid)
+    return None
+
+
+def short_path(p):
+    p = p or ''
+    m = re.search(r'/worktrees/(.+)', p)
+    return m.group(1) if m else p.replace(os.path.expanduser('~'), '~')
+
+
+def up_s(status):
+    """docker 'Up 3 minutes' / 'Up About an hour' -> seconds (approximate, as docker rounds)"""
+    m = re.search(r'Up (\d+|About an?|Less than a) (second|minute|hour|day|week)', status)
+    if not m:
+        return 0
+    n = int(m.group(1)) if m.group(1).isdigit() else 1
+    return n * {'second': 1, 'minute': 60, 'hour': 3600, 'day': 86400, 'week': 604800}[m.group(2)]
+
+
+def cwd_of(pid):
+    if not core.IS_MAC:
+        try:
+            return os.readlink(f'/proc/{pid}/cwd')
+        except OSError:
+            return ''
+    for line in run(['lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn']).splitlines():
+        if line.startswith('n'):
+            return line[1:]
+    return ''
+
+
+def classify(rows, queues):
+    """Heavy jobs and heavy-gate waiters among the processes, with their folder and owner."""
+    by_pid = {r['pid']: r for r in rows}
+    jobs = core.jobs_of(rows, queues)
+    waiters = []
+    for r in rows:
+        name = core.waiter_queue(r['args'])
+        if name:
+            hit = config.find_queue(CFG, name)
+            waiters.append(dict(r, kind=hit[0] if hit else name))
+    for r in jobs + waiters:
+        r['cwd'] = cwd_of(r['pid'])
+        r['where'] = short_path(r['cwd'])
+        tid = thread_of(r['pid'], by_pid)
+        r['owner'] = (thread_name(tid) if tid else None) or place_owner(r['cwd'])
+        if r['owner']:
+            CWD_OWNER[r['cwd']] = CWD_OWNER[r['where']] = r['owner']
+        r.pop('args', None)
+    return jobs, waiters
+
+
+docker_stats = {}
+cpu_stats = {'user': 0, 'sys': 0, 'idle': 100, 'total': 0}
+
+
+def parse_iostat(line):
+    """iostat -n 0 row 'us sy id 1m 5m 15m' -> (user, sys, idle), None for headers."""
+    p = line.split()
+    if len(p) >= 3 and all(x.isdigit() for x in p[:3]):
+        return int(p[0]), int(p[1]), int(p[2])
+    return None
+
+
+def parse_proc_stat(text):
+    """/proc/stat first line -> (user, sys, idle, total) jiffies"""
+    v = [int(x) for x in text.split('\n', 1)[0].split()[1:]] + [0] * 8
+    return v[0] + v[1], v[2] + v[5] + v[6], v[3] + v[4], sum(v[:8])
+
+
+def cpu_pct(a, b):
+    """CPU % (user, sys, idle) between two parse_proc_stat samples."""
+    span = max(1, b[3] - a[3])
+    us, sy = round(100 * (b[0] - a[0]) / span), round(100 * (b[1] - a[1]) / span)
+    return us, sy, max(0, 100 - us - sy)
+
+
+def set_cpu(us, sy, idl):
+    cpu_stats.update(user=us, sys=sy, idle=idl, total=max(0, min(100, 100 - idl)))
+
+
+def cpu_stats_loop():
+    """CPU % (user / sys / idle) every 3 s: a streaming iostat on macOS, /proc/stat deltas on Linux."""
+    while True:
+        try:
+            if core.IS_MAC:
+                p = subprocess.Popen(['iostat', '-w', '3', '-n', '0'], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True)
+                for line in p.stdout:
+                    v = parse_iostat(line)
+                    if v:
+                        set_cpu(*v)
+                p.wait()
+            else:
+                with open('/proc/stat') as f:
+                    a = parse_proc_stat(f.read())
+                time.sleep(3)
+                with open('/proc/stat') as f:
+                    set_cpu(*cpu_pct(a, parse_proc_stat(f.read())))
+                continue
+        except Exception:
+            pass
+        time.sleep(3)
+
+
+def docker_stats_loop():
+    while shutil.which('docker'):  # docker stats takes ~2 s, so it runs on its own clock
+        out = run(['docker', 'stats', '--no-stream', '--format', '{{json .}}'], timeout=20)
+        stats = {}
+        for line in out.splitlines():
+            try:
+                d = json.loads(line)
+                stats[d['Name']] = {'cpu': d.get('CPUPerc', ''), 'mem': d.get('MemUsage', '').split(' / ')[0]}
+            except (ValueError, KeyError):
+                pass
+        docker_stats.clear()
+        docker_stats.update(stats)
+        time.sleep(15)
+
+
+def containers():
+    """Running containers, or None when Docker is missing or down."""
+    if not shutil.which('docker'):
+        return None
+    out = run(['docker', 'ps', '--format', '{{json .}}'])
+    if not out and run(['docker', 'info', '--format', '{{.ServerVersion}}']).strip() == '':
+        return None
+    res = []
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        wd = re.search(r'working_dir=([^,]+)', d.get('Labels', ''))
+        wd = wd.group(1) if wd else ''
+        res.append({'name': d['Names'], 'image': d['Image'], 'status': d['Status'], 'up_s': up_s(d['Status']),
+                    'owner': owner(d['Names']) or owner(wd) or CWD_OWNER.get(wd), **docker_stats.get(d['Names'], {})})
+    return res
+
+
+recent_events = []
+
+
+def parse_events(lines):
+    """events.log lines 'epoch kind pid event cwd' -> events, oldest first, with the wait before each pass."""
+    out, queued_at = [], {}
+    for line in lines:
+        p = line.rstrip('\n').split(' ', 4)
+        if len(p) < 4 or not p[0].isdigit():
+            continue
+        t, pid, ev = int(p[0]), p[2], p[3]
+        hit = config.find_queue(CFG, p[1])
+        kind = hit[0] if hit else p[1]
+        rest = p[4] if len(p) > 4 else ''
+        e = {'t': t, 'kind': kind, 'event': ev}
+        if kind == 'lb':
+            e['text'] = rest
+        else:
+            e.update(where=short_path(rest), owner=place_owner(rest))
+            if ev == 'queued':
+                queued_at[pid] = t
+            elif pid in queued_at:
+                e['waited_s'] = t - queued_at.pop(pid)
+        out.append(e)
+    return out
+
+
+def events():
+    try:
+        with open(EVENTS) as f:
+            out = parse_events(deque(f, 400))
+    except OSError:
+        return []
+    recent_events[:] = out[::-1]
+    return out[-40:][::-1]
+
+
+def gates(m, jobs, waiters, quiet, now=None):
+    """One status per enabled queue. blocked: the machine is too loaded for anyone."""
+    why = core.global_block(CFG['limits'], m, quiet)
+    out = []
+    for key, q in config.enabled(CFG).items():
+        try:
+            lock_age = int((now or time.time()) - os.stat(os.path.join(GATE_DIR, key + '.lock')).st_mtime)
+        except OSError:
+            lock_age = None
+        out.append({'kind': key, 'blocked': why, 'full': core.busy(CFG, key, 'heavy', m, jobs, quiet) is not None,
+                    'running': sum(j['kind'] == key for j in jobs), 'waiting': sum(w['kind'] == key for w in waiters),
+                    'lock_held': lock_age is not None and lock_age < q['lock_ttl'], 'lock_age': lock_age,
+                    'lock_ttl': q['lock_ttl']})
+    return out
+
+
+def queue_meta():
+    return [{'key': k, 'label': q['label'], 'color': q['color']} for k, q in config.enabled(CFG).items()]
+
+
+def snapshot():
+    m = core.metrics()
+    rows = core.processes()
+    jobs, waiters = classify(rows, config.enabled(CFG))
+    quiet = core.read_quiet(GATE_DIR)
+    name = lambda r: os.path.basename(r['args'].split(' --')[0].split(' -')[0])[:48]
+    top = sorted(rows, key=lambda r: -r['cpu'])[:6]
+    return {
+        't': time.time(), 'cores': os.cpu_count(), 'os': CFG['host'].get('os'),
+        'load': [round(x, 2) for x in m['load']], 'cpu': dict(cpu_stats),
+        'swap': {'used': int(m['swap_used']), 'total': int(m['swap_total'])},
+        'pressure': m['pressure'], 'memory': core.memory(),
+        'queues': queue_meta(), 'gates': gates(m, jobs, waiters, quiet), 'jobs': jobs, 'waiters': waiters,
+        'docker': containers(), 'events': events(),
+        'top_cpu': [{'name': name(r), 'cpu': r['cpu'], 'rss_mb': r['rss_mb']} for r in top],
+        'limits': {'load': CFG['limits']['load_max'], 'swap_mb': CFG['limits']['swap_max_mb'],
+                   'pressure_warn': CFG['limits']['pressure_warn'], 'pressure_crit': CFG['limits']['pressure_crit']},
+        'quiet': quiet,
+    }
+
+
+state = {'snap': None, 'history': deque(maxlen=KEEP_S // 3)}
+
+
+def load_history(now):
+    """Reload the last 24 h of samples and rewrite the file without the older ones."""
+    try:
+        with open(HISTORY) as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+    except (OSError, ValueError):
+        rows = []
+    rows = [r for r in rows if r.get('t', 0) >= now - KEEP_S]
+    state['history'].extend(rows)
+    with open(HISTORY, 'w') as f:
+        f.writelines(json.dumps(r) + '\n' for r in rows)
+
+
+def thinned(hist, now):
+    """History for the page: every sample for 10 min, then wider buckets keeping each bucket's peak.
+    The page draws time on a log scale, so older buckets get about as many pixels as recent samples."""
+    out, cur, key = [], None, None
+    for h in hist:
+        age = now - h['t']
+        size = 3 if age < 600 else 30 if age < 3600 else 180 if age < 6 * 3600 else 600
+        k = (size, h['t'] // size)
+        if k != key:
+            if cur:
+                out.append(cur)
+            cur, key = dict(h), k
+        else:
+            cur = {f: max(cur.get(f, 0), h.get(f, 0)) for f in cur.keys() | h.keys()}  # bucket peak, t = its last
+    return out + ([cur] if cur else [])
+
+
+track = {'open': {}, 'done': deque(maxlen=3000)}
+
+
+def load_activity():
+    try:
+        with open(ACTIVITY) as f:
+            for line in f:
+                try:
+                    iv = json.loads(line)
+                except ValueError:
+                    continue
+                if iv.get('end', 0) >= time.time() - WINDOW:
+                    track['done'].append(iv)
+    except OSError:
+        pass
+
+
+def same_owner(a, b):
+    return (a['owner'] and a['owner'] == b['owner']) or (a['where'] and a['where'] == b['where'])
+
+
+def link_wait(job, evs):
+    """Did this job pass through heavy-gate? A wait (seen by the sampler, or a 'go' in the log) of the same
+    queue and owner that ended just before the job started says yes."""
+    near = lambda t: job['start'] - 60 <= t <= job['start'] + 10
+    for w in list(track['open'].values()) + list(track['done'])[-200:]:
+        if w['type'] == 'wait' and w['kind'] == job['kind'] and same_owner(w, job) and near(w['end']):
+            return 'queue', int(w['end'] - w['start'])
+    for e in (evs or []) + recent_events:
+        if e['event'] == 'go' and e['kind'] == job['kind'] and same_owner(e, job) and near(e['t']):
+            return 'queue', e.get('waited_s', 0)
+    return 'bypass', 0
+
+
+def update_activity(s, now):
+    seen = {}
+    for j in s['jobs']:
+        seen[('job', j['pid'])] = {'type': 'job', 'kind': j['kind'], 'owner': j['owner'], 'where': j['where'],
+                                   'what': j['what'], 'start': int(now - j['age_s'])}
+    for w in s['waiters']:
+        seen[('wait', w['pid'])] = {'type': 'wait', 'kind': w['kind'], 'owner': w['owner'], 'where': w['where'],
+                                    'what': '', 'start': int(now - w['age_s'])}
+    for c in s['docker'] or []:
+        seen[('ctr', c['name'])] = {'type': 'container', 'kind': 'docker', 'owner': c['owner'], 'where': '',
+                                    'what': c['name'], 'start': int(now - c['up_s'])}
+    opened = track['open']
+    for k, iv in seen.items():
+        if k in opened:
+            opened[k]['end'] = int(now)
+        else:
+            iv['end'] = int(now)
+            if iv['type'] == 'job':
+                iv['via'], iv['waited'] = link_wait(iv, s['events'])
+            opened[k] = iv
+    closed = [opened.pop(k) for k in [k for k in opened if k not in seen]]
+    if closed:
+        track['done'].extend(closed)
+        with open(ACTIVITY, 'a') as f:  # shortcut: never trimmed, ~200 bytes a job
+            f.writelines(json.dumps(iv) + '\n' for iv in closed)
+    for j in s['jobs']:
+        iv = opened[('job', j['pid'])]
+        j['via'], j['waited'] = iv['via'], iv['waited']
+    cutoff = now - WINDOW
+    s['activity'] = [dict(iv, open=False) for iv in track['done'] if iv['end'] >= cutoff] + \
+                    [dict(iv, open=True) for iv in opened.values()]
+    for iv in s['activity']:  # history written before its owner was known
+        if not iv['owner'] and iv['where']:
+            iv['owner'] = place_owner(iv['where'])
+
+
+wake_ev = threading.Event()
+sse_cond = threading.Condition()
+sse_state = {'ver': 0, 'payload': ''}
+
+
+def gate_watch_loop():
+    """kqueue watcher on the state dir (0% CPU): wakes the sampler as soon as a job queues or passes.
+    Without kqueue (Linux) the sampler just polls every 2 s."""
+    if not hasattr(select, 'kqueue'):
+        return
+    while True:
+        fds = []
+        try:
+            kq = select.kqueue()
+            flags = select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR
+            fflags = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE
+            for p in (GATE_DIR, EVENTS):
+                fd = os.open(p, os.O_EVTONLY)
+                fds.append(fd)
+                kq.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=flags, fflags=fflags)], 0)
+            while True:
+                if kq.control(None, 4, 30):
+                    wake_ev.set()
+        except Exception:
+            time.sleep(2)
+        finally:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def publish(s):
+    """Hand a snapshot to every SSE client."""
+    payload = json.dumps({**s, 'history': thinned(list(state['history']), s['t'])})
+    with sse_cond:
+        sse_state['payload'] = payload
+        sse_state['ver'] += 1
+        sse_cond.notify_all()
+
+
+def sse_frame(payload):
+    return f'data: {payload}\n\n'.encode()  # json.dumps never emits a newline, so one data: line is enough
+
+
+def sampler():
+    last_hist = 0
+    while True:
+        try:
+            s = snapshot()
+            update_activity(s, s['t'])
+            state['snap'] = s
+            if s['t'] - last_hist >= 2.8:
+                last_hist = s['t']
+                row = {'t': int(s['t']), 'load': s['load'][0], 'swap': s['swap']['used'],
+                       'jobs': len(s['jobs']), 'waiting': len(s['waiters']),
+                       'blocked': int(any(g['blocked'] for g in s['gates']))}
+                state['history'].append(row)
+                with open(HISTORY, 'a') as f:
+                    f.write(json.dumps(row) + '\n')
+            publish(s)
+        except Exception as e:  # keep serving the last good snapshot
+            print('sample failed:', e, file=sys.stderr)
+        if wake_ev.wait(timeout=2.0):
+            time.sleep(0.15)  # debounce burst writes
+            wake_ev.clear()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, body, ctype):
+        b = body.encode()
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        path = self.path.split('?')[0]
+        if path == '/api/state':
+            self.send(sse_state['payload'] or json.dumps({**(state['snap'] or {}), 'history': []}), 'application/json')
+        elif path == '/api/stream':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Connection', 'keep-alive')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+            ver = 0
+            try:
+                while True:
+                    with sse_cond:
+                        sse_cond.wait_for(lambda: sse_state['ver'] != ver, timeout=15)
+                        if sse_state['ver'] == ver:
+                            self.wfile.write(b': keepalive\n\n')
+                            self.wfile.flush()
+                            continue
+                        ver, payload = sse_state['ver'], sse_state['payload']
+                    self.wfile.write(sse_frame(payload))
+                    self.wfile.flush()
+            except OSError:
+                pass
+        elif path in ('/', '/index.html'):
+            with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'lb-dashboard.html')) as f:
+                self.send(f.read(), 'text/html; charset=utf-8')
+        else:
+            self.send_error(404)
+
+
+def main(argv):
+    port = int(argv[0]) if argv else int((CFG.get('dashboard') or {}).get('port', 8765))
+    os.makedirs(GATE_DIR, exist_ok=True)
+    open(EVENTS, 'a').close()
+    load_activity()
+    load_history(time.time())
+    for loop in (gate_watch_loop, cpu_stats_loop, docker_stats_loop, sampler):
+        threading.Thread(target=loop, daemon=True).start()
+    print(f'lb-dashboard: http://127.0.0.1:{port}', file=sys.stderr)
+    ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

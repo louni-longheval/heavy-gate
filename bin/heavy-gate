@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""heavy-gate: one machine, many agents. Blocks until there is room for one more heavy job.
+
+  heavy-gate <queue>[-light] [max_wait_s]   wait for a slot, then exit 0 (exit 1 after max_wait_s, default 3600)
+  heavy-gate init [--print|--detect] [--force] [--queues a,b]
+  heavy-gate status
+  heavy-gate quiet <minutes> <reason>       hold every new heavy job (a measurement window)
+  heavy-gate unquiet
+
+Use: heavy-gate go && go test ./internal/foo/...
+Waiters pass one at a time: a lock dir per queue, held until the job has had lock_ttl seconds to show up."""
+import json
+import os
+import shutil
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'lib'))
+from heavy_gate import config, core  # noqa: E402
+
+
+def die(msg, code=2):
+    print(f'heavy-gate: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+def gate(cfg, name, max_wait):
+    hit = config.find_queue(cfg, name)
+    if not hit:
+        die(f"unknown queue {name!r}; queues: {', '.join(config.enabled(cfg))}")
+    key, cls = hit
+    q = cfg['queues'][key]
+    if not q.get('enabled', True):
+        print(f'heavy-gate: queue {key} is disabled, go', file=sys.stderr)
+        return
+    state = config.state_dir(cfg)
+    os.makedirs(state, exist_ok=True)
+    lock = os.path.join(state, f'{key}.lock')
+    ttl, step, early = q['lock_ttl'], q['poll_step'], q.get('early_release_s')
+    queues = config.enabled(cfg)
+    waited, holding = 0, False
+
+    def why():
+        return core.busy(cfg, key, cls, core.metrics(), core.jobs_of(core.processes(), queues), core.read_quiet(state))
+
+    def tick(reason):
+        nonlocal waited
+        if waited >= max_wait:
+            if holding:  # hand the lock on instead of blocking the next waiter for ttl s
+                shutil.rmtree(lock, ignore_errors=True)
+            core.log_event(state, key, 'gave-up')
+            die(f'gave up after {waited}s ({reason})', 1)
+        if waited == 0:
+            core.log_event(state, key, 'queued')
+        if waited % 120 < step:
+            print(f'heavy-gate: waiting ({reason})', file=sys.stderr)
+        time.sleep(step)
+        waited += step
+
+    while True:
+        try:
+            os.mkdir(lock)
+            holding = True
+            break
+        except FileExistsError:
+            pass
+        try:
+            age = time.time() - os.stat(lock).st_mtime
+        except FileNotFoundError:
+            continue
+        # stale: the holder passed ttl s ago, or died; or its job is already over and the gate is idle again
+        if age >= ttl or (early is not None and age >= early and why() is None):
+            shutil.rmtree(lock, ignore_errors=True)
+            continue
+        tick(f'queued behind another {key} job')
+    while reason := why():
+        os.utime(lock)
+        tick(reason)
+    os.utime(lock)  # left in place: blocks the next waiter for ttl s, so this job is running before it checks
+    core.log_event(state, key, 'go')
+    print(f'heavy-gate: go ({key})', file=sys.stderr)
+
+
+def init(args):
+    host = config.detect_host()
+    found = config.detect_toolchains()
+    if '--detect' in args:
+        print(json.dumps({'host': host, 'toolchains': {k: v for k, v in found.items() if v}}, indent=2))
+        return
+    enable = None
+    if '--queues' in args:
+        i = args.index('--queues')
+        enable = args[i + 1].split(',') if i + 1 < len(args) else die('--queues needs a list, e.g. go,docker')
+    cfg = config.defaults(host, found, enable)
+    if '--print' in args:
+        print(json.dumps(cfg, indent=2))
+        return
+    path = config.config_path()
+    if os.path.exists(path) and '--force' not in args:
+        die(f'{path} exists; edit it, or rerun with --force to start over', 1)
+    config.save(cfg, path)
+    on = [k for k, q in cfg['queues'].items() if q['enabled']]
+    print(f"heavy-gate: wrote {path}\n  host: {host['cores']} cores, {host['ram_gb']} GB, {host['os']}\n"
+          f"  limits: {json.dumps(cfg['limits'])}\n  queues on: {', '.join(on) or 'none'}")
+
+
+def status(cfg):
+    state = config.state_dir(cfg)
+    m, quiet = core.metrics(), core.read_quiet(state)
+    queues = config.enabled(cfg)
+    rows = core.processes()
+    jobs = core.jobs_of(rows, queues)
+    waiters = [w for w in (core.waiter_queue(r['args']) for r in rows) if w]
+    L = cfg['limits']
+    print(f"load {m['load'][0]:.1f}/{L['load_max']} · swap {int(m['swap_used'])}/{L['swap_max_mb']} MB · "
+          f"pressure {m['pressure']}")
+    block = core.global_block(L, m, quiet)
+    if block:
+        print(f'blocked: {block}')
+    for key, q in queues.items():
+        mine = [j for j in jobs if j['kind'] == key]
+        n_wait = sum(1 for w in waiters if (config.find_queue(cfg, w) or [None])[0] == key)
+        why = core.busy(cfg, key, 'heavy', m, jobs, quiet)
+        print(f"  {key:<10} {len(mine)} running, {n_wait} waiting · {'wait: ' + why if why else 'free'}")
+        for j in mine:
+            print(f"    {j['pid']:>7} {j['what']}")
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd == 'init':
+        return init(rest)
+    try:
+        cfg = config.load()
+    except (ValueError, OSError) as e:
+        die(f'bad config {config.config_path()}: {e}')
+    state = config.state_dir(cfg)
+    if cmd == 'status':
+        status(cfg)
+    elif cmd == 'quiet':
+        if len(rest) < 2 or not rest[0].isdigit():
+            die('usage: heavy-gate quiet <minutes> <reason>')
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, 'quiet'), 'w') as f:
+            f.write(f"{int(time.time()) + 60 * int(rest[0])}\n{' '.join(rest[1:])}\n")
+        print(f'heavy-gate: no new heavy job for {rest[0]} min (HEAVY_GATE_QUIET_OK=1 lets yours through)')
+    elif cmd == 'unquiet':
+        try:
+            os.remove(os.path.join(state, 'quiet'))
+        except FileNotFoundError:
+            pass
+    else:
+        if rest and not rest[0].isdigit():
+            die('max_wait_s must be a number of seconds')
+        gate(cfg, cmd, int(rest[0]) if rest else 3600)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

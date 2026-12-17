@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook (Bash), driven by heavy-gate's config.json.
+
+Inside a configured domain it:
+  - denies an accidental full test suite (a queue's full_suite_guard) unless ALLOW_FULL_SUITE=1 is in the command;
+  - puts a heavy command that skips the queue behind heavy-gate, with its queue's flags, env caps and renice;
+  - upgrades an already-gated command to its light queue and injects missing flags."""
+import json
+import os
+import re
+import shlex
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'lib'))
+from heavy_gate import config  # noqa: E402
+
+HOME = os.path.expanduser('~')
+GATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'heavy-gate')  # sibling, through the symlink
+SEGMENT = re.compile(r'[^\n|;&]*')
+
+
+def code_only(cmd):
+    """The command without heredoc bodies and quoted strings: a commit message saying "go test" runs nothing."""
+    cmd = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", '', cmd, flags=re.S)
+    return re.sub(r"'[^']*'|\"[^\"]*\"", '', cmd)
+
+
+def in_domain(cfg, cmd, cwd):
+    for d in cfg.get('domains') or []:
+        if d == '*':
+            return True
+        full = os.path.expanduser(d).rstrip('/')
+        if cwd == full or cwd.startswith(full + '/') or full in cmd or full.replace(HOME, '~', 1) in cmd:
+            return True
+    return False
+
+
+def kind_of(cfg, code):
+    """(queue, 'heavy'|'light') of the first enabled queue whose hook pattern matches."""
+    for key, q in config.enabled(cfg).items():
+        h = q.get('hook') or {}
+        for cls in ('heavy', 'light'):
+            if h.get(f'{cls}_pattern') and re.search(h[f'{cls}_pattern'], code):
+                return key, cls
+    return None
+
+
+def full_suite_reason(cfg, cmd):
+    if 'ALLOW_FULL_SUITE=1' in cmd:
+        return None
+    code = code_only(cmd)
+    for q in config.enabled(cfg).values():
+        g = q.get('full_suite_guard')
+        if not g:
+            continue
+        for m in re.finditer(g['pattern'], code):
+            rest = SEGMENT.match(code, m.end()).group(0)
+            if not (g.get('exempt') and re.search(g['exempt'], rest)):
+                return g['message']
+    return None
+
+
+def inject(cmd, code, hook, cls):
+    for f in hook.get('inject_flags') or []:
+        if f.get('class', cls) != cls or (f.get('unless') and re.search(f['unless'], code)):
+            continue
+        cmd = re.sub(f['after'], lambda m: f"{m.group(0)} {f['flags']}", cmd)
+    return cmd
+
+
+def gated(cfg, cmd, cwd, gate=GATE):
+    """The command to run instead, or None to leave it alone."""
+    if not in_domain(cfg, cmd, cwd):
+        return None
+    code = code_only(cmd)
+    hit = kind_of(cfg, code)
+    if not hit:
+        return None
+    key, cls = hit
+    hook = cfg['queues'][key].get('hook') or {}
+    new = inject(cmd, code, hook, cls)
+    if re.search(r'heavy-gate\s', cmd):  # already queued: only route light jobs to their lane and add flags
+        if cls == 'light':
+            new = re.sub(rf'(heavy-gate\s+){re.escape(key)}(?=\s|$)', rf'\g<1>{key}-light', new)
+        return new if new != cmd else None
+    pre = [f"renice +{int(hook['nice'])} $$ >/dev/null 2>&1 || true"] if hook.get('nice') else []
+    pre += [f'export {k}={shlex.quote(str(v))}' for k, v in (hook.get('env') or {}).items()]
+    name = f'{key}-light' if cls == 'light' else key
+    return f'{shlex.quote(gate)} {name} && {{\n' + '\n'.join(pre + [new]) + '\n}'
+
+
+def decide(cfg, data):
+    """The hook's JSON answer for one PreToolUse event, or None."""
+    inp = data.get('tool_input') or {}
+    cmd = inp.get('command') or ''
+    cwd = data.get('cwd') or os.getcwd()
+    if not in_domain(cfg, cmd, cwd):
+        return None
+    reason = full_suite_reason(cfg, cmd)
+    if reason:
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                       'permissionDecisionReason': reason}}
+    new = gated(cfg, cmd, cwd)
+    if new:
+        port = (cfg.get('dashboard') or {}).get('port', 8765)
+        return {'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse',
+            'updatedInput': {**inp, 'command': new},
+            'additionalContext': 'heavy-gate: this heavy command was queued behind the load balancer; it may wait '
+                                 f'for the machine to free up. Live queue: http://127.0.0.1:{port}'}}
+    return None
+
+
+def main():
+    try:
+        out = decide(config.load(), json.load(sys.stdin))
+    except Exception as e:  # never break the agent's shell over a hook problem
+        print(f'heavy-gate-hook: {e}', file=sys.stderr)
+        return
+    if out:
+        print(json.dumps(out))
+
+
+if __name__ == '__main__':
+    main()
