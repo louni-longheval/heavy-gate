@@ -24,9 +24,39 @@ GATE_DIR = config.state_dir(CFG)
 EVENTS = os.path.join(GATE_DIR, 'events.log')
 ACTIVITY = os.path.join(GATE_DIR, 'activity.jsonl')  # closed job/wait/container intervals, one JSON per line
 HISTORY = os.path.join(GATE_DIR, 'history.jsonl')    # one machine sample per line, kept 24 h across restarts
+OWNERS_FILE = os.path.join(GATE_DIR, 'owners.json')  # persisted folder -> owner cache across restarts
 KEEP_S = 24 * 3600
 WINDOW = 3 * 3600  # how far back the activity timeline goes
 CWD_OWNER = {}     # folder -> owner, learned from processes whose owner is known (for events and containers)
+
+
+def load_owners():
+    try:
+        with open(OWNERS_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            CWD_OWNER.update({k: v for k, v in data.items() if k and v})
+    except (OSError, ValueError):
+        pass
+
+
+def remember_owner(paths, name):
+    if not name:
+        return
+    changed = False
+    for p in paths:
+        if p and CWD_OWNER.get(p) != name:
+            CWD_OWNER[p] = name
+            changed = True
+    if changed:
+        try:
+            os.makedirs(GATE_DIR, exist_ok=True)
+            tmp = OWNERS_FILE + '.tmp'
+            with open(tmp, 'w') as f:
+                json.dump(CWD_OWNER, f)
+            os.replace(tmp, OWNERS_FILE)
+        except OSError:
+            pass
 
 # Optional T3 Code discovery: every T3 agent process carries T3CODE_THREAD_ID, and T3's database names threads.
 T3_DB = os.path.expanduser('~/.t3/userdata/statev2.sqlite')
@@ -172,7 +202,7 @@ def classify(rows, queues):
         tid = thread_of(r['pid'], by_pid)
         r['owner'] = (thread_name(tid) if tid else None) or place_owner(r['cwd'])
         if r['owner']:
-            CWD_OWNER[r['cwd']] = CWD_OWNER[r['where']] = r['owner']
+            remember_owner((r['cwd'], r['where']), r['owner'])
         r.pop('args', None)
     return jobs, waiters
 
@@ -304,7 +334,8 @@ def events():
 
 def gates(m, jobs, waiters, quiet, now=None):
     """One status per enabled queue. blocked: the machine is too loaded for anyone."""
-    why = core.global_block(CFG['limits'], m, quiet)
+    counted = [j for j in jobs if CFG['queues'].get(j['kind'], {}).get('max_concurrent')]
+    why = core.global_block(CFG['limits'], m, quiet, counted)
     out = []
     for key, q in config.enabled(CFG).items():
         try:
@@ -322,21 +353,97 @@ def queue_meta():
     return [{'key': k, 'label': q['label'], 'color': q['color']} for k, q in config.enabled(CFG).items()]
 
 
+def proc_detail(pid):
+    """Detailed live inspection of a single process for the dashboard foreground sheet."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return {'error': 'invalid pid'}
+    out = run(['ps', '-Ao', 'pid=,ppid=,user=,pcpu=,rss=,etime=,nice=,state=,args='])
+    by_pid, children = {}, []
+    for line in out.splitlines():
+        p = line.split(None, 8)
+        if len(p) != 9:
+            continue
+        try:
+            row = {
+                'pid': int(p[0]), 'ppid': int(p[1]), 'user': p[2],
+                'cpu': float(p[3]), 'rss_mb': int(p[4]) // 1024,
+                'age_s': core.etime_s(p[5]), 'nice': int(p[6]),
+                'state': p[7], 'args': p[8],
+            }
+        except ValueError:
+            continue
+        by_pid[row['pid']] = row
+        if row['ppid'] == pid:
+            children.append(row)
+    me = by_pid.get(pid)
+    if not me:
+        return {'alive': False, 'pid': pid}
+    cwd = cwd_of(pid)
+    where = short_path(cwd)
+    tid = thread_of(pid, by_pid)
+    own = (thread_name(tid) if tid else None) or place_owner(cwd)
+    if own:
+        remember_owner((cwd, where), own)
+    parent = by_pid.get(me['ppid'])
+    short_cmd = lambda a: os.path.basename(a.split(' --')[0].split(' -')[0])[:48]
+    children.sort(key=lambda c: (-c['cpu'], -c['rss_mb']))
+    return {
+        'alive': True,
+        'pid': me['pid'], 'ppid': me['ppid'], 'user': me['user'],
+        'cpu': me['cpu'], 'rss_mb': me['rss_mb'], 'age_s': me['age_s'],
+        'nice': me['nice'], 'state': me['state'], 'args': me['args'],
+        'cwd': cwd, 'where': where, 'owner': own,
+        'parent': ({'pid': parent['pid'], 'name': short_cmd(parent['args']),
+                    'cpu': parent['cpu'], 'rss_mb': parent['rss_mb']} if parent else None),
+        'children': [{'pid': c['pid'], 'name': short_cmd(c['args']),
+                      'cpu': c['cpu'], 'rss_mb': c['rss_mb'], 'age_s': c['age_s']}
+                     for c in children[:12]],
+    }
+
+
 def snapshot():
     m = core.metrics()
+    m['cpu_idle'] = cpu_stats.get('idle')
     rows = core.processes()
-    jobs, waiters = classify(rows, config.enabled(CFG))
+    enabled_q = config.enabled(CFG)
+    jobs, waiters = classify(rows, enabled_q)
     quiet = core.read_quiet(GATE_DIR)
+    ctrs = containers()
+    # Surface heavy active Docker containers (>= 25% CPU) in the docker queue if enabled and not already shown via CLI
+    if ctrs and 'docker' in enabled_q:
+        has_docker_cli = any(j['kind'] == 'docker' for j in jobs)
+        for c in ctrs:
+            try:
+                c_cpu = float((c.get('cpu') or '0').rstrip('%'))
+            except ValueError:
+                c_cpu = 0.0
+            if c_cpu >= 25.0 and not has_docker_cli:
+                jobs.append({
+                    'pid': f"ctr:{c['name']}", 'ppid': 0, 'cpu': c_cpu, 'rss_mb': 0,
+                    'age_s': c.get('up_s', 0), 'kind': 'docker', 'cls': 'heavy',
+                    'what': f"container {c['name']} ({c['image']})"[:90],
+                    'cwd': '', 'where': '', 'owner': c.get('owner'),
+                })
     name = lambda r: os.path.basename(r['args'].split(' --')[0].split(' -')[0])[:48]
     top = sorted(rows, key=lambda r: -r['cpu'])[:6]
+    gate_list = gates(m, jobs, waiters, quiet)
+    culprit = None
+    if any(g['blocked'] for g in gate_list):
+        for r in top:
+            nm = name(r)
+            if r['cpu'] >= 60.0 and nm not in ('kernel_task', 'idle'):
+                culprit = {'pid': r['pid'], 'name': nm, 'cpu': r['cpu'], 'rss_mb': r['rss_mb']}
+                break
     return {
         't': time.time(), 'cores': os.cpu_count(), 'os': CFG['host'].get('os'),
         'load': [round(x, 2) for x in m['load']], 'cpu': dict(cpu_stats),
         'swap': {'used': int(m['swap_used']), 'total': int(m['swap_total'])},
         'pressure': m['pressure'], 'memory': core.memory(),
-        'queues': queue_meta(), 'gates': gates(m, jobs, waiters, quiet), 'jobs': jobs, 'waiters': waiters,
-        'docker': containers(), 'events': events(),
-        'top_cpu': [{'name': name(r), 'cpu': r['cpu'], 'rss_mb': r['rss_mb']} for r in top],
+        'queues': queue_meta(), 'gates': gate_list, 'culprit': culprit, 'jobs': jobs, 'waiters': waiters,
+        'docker': ctrs, 'events': events(),
+        'top_cpu': [{'pid': r['pid'], 'name': name(r), 'cpu': r['cpu'], 'rss_mb': r['rss_mb']} for r in top],
         'limits': {'load': CFG['limits']['load_max'], 'swap_mb': CFG['limits']['swap_max_mb'],
                    'pressure_warn': CFG['limits']['pressure_warn'], 'pressure_crit': CFG['limits']['pressure_crit']},
         'quiet': quiet,
@@ -529,9 +636,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
-        path = self.path.split('?')[0]
+        path, _, qs = self.path.partition('?')
         if path == '/api/state':
             self.send(sse_state['payload'] or json.dumps({**(state['snap'] or {}), 'history': []}), 'application/json')
+        elif path == '/api/proc':
+            m = re.search(r'(?:^|&)pid=(\d+)', qs)
+            if not m:
+                self.send_error(400)
+                return
+            self.send(json.dumps(proc_detail(int(m.group(1)))), 'application/json')
         elif path == '/api/stream':
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
@@ -564,6 +677,7 @@ def main(argv):
     port = int(argv[0]) if argv else int((CFG.get('dashboard') or {}).get('port', 8765))
     os.makedirs(GATE_DIR, exist_ok=True)
     open(EVENTS, 'a').close()
+    load_owners()
     load_activity()
     load_history(time.time())
     for loop in (gate_watch_loop, cpu_stats_loop, docker_stats_loop, sampler):

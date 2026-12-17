@@ -81,11 +81,20 @@ class QueueSnapshotTest(unittest.TestCase):
 
     def test_snapshot_shape(self):
         s = dash.snapshot()
-        for k in ('queues', 'gates', 'jobs', 'waiters', 'limits', 'load', 'cpu', 'swap', 'memory', 'events', 'top_cpu'):
+        for k in ('queues', 'gates', 'culprit', 'jobs', 'waiters', 'limits', 'load', 'cpu', 'swap', 'memory', 'events', 'top_cpu'):
             self.assertIn(k, s)
         self.assertEqual([q['key'] for q in s['queues']], ['flutter', 'go', 'mytool'])
         self.assertEqual(s['limits']['load'], 30)
+        if s['top_cpu']:
+            self.assertIn('pid', s['top_cpu'][0])
         json.dumps(s)
+
+    def test_owners_cache_persists(self):
+        dash.remember_owner(('/tmp/demo-wt', 'demo-wt'), 'Demo Thread')
+        self.assertTrue(os.path.exists(dash.OWNERS_FILE))
+        dash.CWD_OWNER.clear()
+        dash.load_owners()
+        self.assertEqual(dash.CWD_OWNER.get('/tmp/demo-wt'), 'Demo Thread')
 
 
 class ActivityTest(unittest.TestCase):
@@ -146,6 +155,10 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(json.loads(line[6:])['t'], snap['t'])
         page = urllib.request.urlopen(self.base + '/', timeout=5).read().decode()
         self.assertIn('<canvas id="room"', page)
+        self.assertIn('id="sheet-bg"', page)
+        proc = json.load(urllib.request.urlopen(f'{self.base}/api/proc?pid={os.getpid()}', timeout=5))
+        self.assertTrue(proc['alive'])
+        self.assertEqual(proc['pid'], os.getpid())
         with self.assertRaises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(self.base + '/nope', timeout=5)
         e.exception.close()

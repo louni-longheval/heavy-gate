@@ -30,7 +30,19 @@ class BusyTest(unittest.TestCase):
     def test_global_limits(self):
         self.assertIn('load 31', self.busy('docker', m=metrics(load=31)))
         self.assertIn('critical', self.busy('go', m=metrics(pressure=4)))
-        self.assertIn('swap 5200', self.busy('go', m=metrics(swap=5200)))
+        # Cold swap (pressure normal) between swap_max and swap_hard allows one solo job, blocks a second.
+        self.assertIsNone(self.busy('go', m=metrics(swap=5200, pressure=1)))
+        self.assertIn('memory warning', self.busy('go', m=metrics(swap=5200, pressure=1), jobs=[job('rust')]))
+        # Warm swap (pressure >= warn) blocks at swap_max; hard swap always blocks.
+        self.assertIn('swap 5200', self.busy('go', m=metrics(swap=5200, pressure=2)))
+        self.assertIn('swap 8200', self.busy('go', m=metrics(swap=8200, pressure=1)))
+
+    def test_idle_cpu_decay_bypass(self):
+        high = {**metrics(load=45, pressure=1), 'cpu_idle': 65}
+        self.assertIsNone(self.busy('go', m=high))
+        self.assertIn('load 45', self.busy('go', m=high, jobs=[job('go')]))
+        self.assertIn('load 45', self.busy('go', m={**high, 'cpu_idle': 20}))
+        self.assertIn('load 45', self.busy('go', m={**high, 'pressure': 2}))
 
     def test_go_two_slots_when_calm_one_otherwise(self):
         one = [job('go')]
@@ -88,6 +100,9 @@ class DetectTest(unittest.TestCase):
         self.assertEqual(self.kind(f'{flutter} build macos'), ('flutter', 'heavy'))
         self.assertIsNone(self.kind(f'{flutter} analyze'))
         self.assertEqual(self.kind('/usr/local/go/bin/go test ./internal/x/...'), ('go', 'heavy'))
+        self.assertEqual(self.kind('/usr/local/bin/golangci-lint run ./...'), ('go', 'heavy'))
+        self.assertEqual(self.kind('go run github.com/99designs/gqlgen generate'), ('go', 'heavy'))
+        self.assertIsNone(self.kind('go run ./cmd/server'))
         self.assertIsNone(self.kind('go env GOPATH'))
         self.assertIsNone(self.kind('go vet ./...'))
         self.assertEqual(self.kind('/Users/a/.cargo/bin/cargo build --release'), ('rust', 'heavy'))

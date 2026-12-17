@@ -41,7 +41,11 @@ def gate(cfg, name, max_wait):
     waited, holding = 0, False
 
     def why():
-        return core.busy(cfg, key, cls, core.metrics(), core.jobs_of(core.processes(), queues), core.read_quiet(state))
+        m = core.metrics()
+        jobs = core.jobs_of(core.processes(), queues)
+        if m['load'][0] >= cfg['limits']['load_max'] and not any(queues.get(j['kind'], {}).get('max_concurrent') for j in jobs):
+            m['cpu_idle'] = core.cpu_idle_pct()
+        return core.busy(cfg, key, cls, m, jobs, core.read_quiet(state))
 
     def tick(reason):
         nonlocal waited

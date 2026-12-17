@@ -154,27 +154,53 @@ def read_quiet(state, now=None):
         return None
 
 
-def global_block(limits, m, quiet):
+def cpu_idle_pct():
+    """Instantaneous CPU idle % (0-100), or None if unavailable. Only called when load is decaying."""
+    if IS_MAC:
+        out = run(['iostat', '-c', '2', '-w', '1', '-n', '0'], timeout=4)
+        rows = [line.split() for line in out.splitlines() if len(line.split()) >= 3 and all(x.isdigit() for x in line.split()[:3])]
+        return int(rows[-1][2]) if rows else None
+    try:
+        with open('/proc/stat') as f:
+            a = [int(x) for x in f.readline().split()[1:9]]
+        time.sleep(0.5)
+        with open('/proc/stat') as f:
+            b = [int(x) for x in f.readline().split()[1:9]]
+        dt = max(1, sum(b) - sum(a))
+        return round(100 * ((b[3] + b[4]) - (a[3] + a[4])) / dt)
+    except OSError:
+        return None
+
+
+def global_block(limits, m, quiet, active_jobs=None):
     """Why no queue may start a job right now, or None."""
     if quiet:
         return f"measurement window until {time.strftime('%H:%M', time.localtime(quiet['until']))}: {quiet['who']}"
-    if m['load'][0] >= limits['load_max']:
-        return f"load {int(m['load'][0])} >= {limits['load_max']}"
     if m['pressure'] >= limits['pressure_crit']:
         return 'memory pressure critical'
-    if m['swap_used'] >= limits['swap_max_mb']:
-        return f"swap {int(m['swap_used'])} MB >= {limits['swap_max_mb']}"
+    swap_hard = limits.get('swap_hard_mb') or limits['swap_max_mb']
+    if m['swap_used'] >= swap_hard:
+        return f"swap {int(m['swap_used'])} MB >= {swap_hard}"
+    if m['swap_used'] >= limits['swap_max_mb'] and m['pressure'] >= limits['pressure_warn']:
+        return f"swap {int(m['swap_used'])} MB >= {limits['swap_max_mb']} (pressure {m['pressure']})"
+    if m['load'][0] >= limits['load_max']:
+        # Idle-CPU decay bypass: after a spike, 1-min load decays slowly even when the CPU is already idle.
+        idle = m.get('cpu_idle')
+        if (idle is not None and idle >= 50 and m['pressure'] < limits['pressure_warn']
+                and active_jobs is not None and len(active_jobs) == 0):
+            return None
+        return f"load {int(m['load'][0])} >= {limits['load_max']}"
     return None
 
 
 def busy(cfg, key, cls, m, jobs, quiet=None):
     """Why a new `cls` job of queue `key` must wait, or None when it may start."""
     limits, queues = cfg['limits'], cfg['queues']
-    why = global_block(limits, m, None if os.environ.get('HEAVY_GATE_QUIET_OK') else quiet)
+    counted = [j for j in jobs if queues.get(j['kind'], {}).get('max_concurrent')]
+    why = global_block(limits, m, None if os.environ.get('HEAVY_GATE_QUIET_OK') else quiet, counted)
     if why:
         return why
     q, swap, press = queues[key], m['swap_used'], m['pressure']
-    counted = [j for j in jobs if queues.get(j['kind'], {}).get('max_concurrent')]
     # Under memory warning never stack two heavy jobs, across queues; one alone always passes so nothing deadlocks.
     if (press >= limits['pressure_warn'] or swap >= limits['swap_warn_mb']) and counted:
         return f'memory warning (pressure {press}, swap {int(swap)} MB) with {len(counted)} active job(s)'

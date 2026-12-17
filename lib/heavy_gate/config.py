@@ -67,6 +67,7 @@ def tune(host):
         'load_max': max(12, cores * 3) if host['os'] == 'darwin' else max(8, cores * 2),
         'load_calm': round(cores * 1.5),
         'swap_max_mb': swap_max,
+        'swap_hard_mb': max(swap_max + 3000, int(swap_max * 1.6)),
         'swap_warn_mb': swap_warn,
         'swap_calm_mb': swap_warn * 3 // 4,
         'pressure_warn': 2,
@@ -102,20 +103,29 @@ def presets(host):
                            f'`flutter test -j {jobs} --no-pub test/foo_test.dart`. If the full suite is really needed, '
                            'prefix the command with `ALLOW_FULL_SUITE=1`.'},
         },
+        'docker': {
+            'label': 'Docker', 'color': '#00b894',
+            'detect': {'heavy': r'(^|/)docker\s+(build|buildx\s+build|run)\b|(^|/)docker[- ]compose\b[^\n]*(up|build)\b'},
+            'hook': {
+                'heavy_pattern': rf'\bdocker[- ]compose\b{seg}\s(up|build)\b|\bdocker\s+(build|buildx\s+build|run)\b',
+                'inject_flags': [{'after': r'\bdocker\s+run\b', 'flags': f'--cpus={max(2, min(4, procs // 2))}',
+                                  'unless': r'\s(--cpus|--cpuset-cpus)\b'}],
+                'nice': 10},
+        },
         'go': {
             **fast, 'label': 'Go', 'color': '#f47230', 'max_concurrent': 2,
-            'detect': {'heavy': r'(^|/)go\s+(test|build|run)\b'},
-            'hook': {'heavy_pattern': r'\bgo\s+(test|build)\b', 'env': {'GOMAXPROCS': str(procs)}, 'nice': 10},
+            'detect': {'heavy': r'(^|/)go\s+(test|build)\b|(^|/)go\s+run\s+.*(generate|gqlgen|sqlc)\b|(^|/)golangci-lint\s+run\b'},
+            'hook': {
+                'heavy_pattern': r'\bgo\s+(test|build)\b|\bgo\s+run\s+\S*(generate|gqlgen|sqlc)\b|\bgolangci-lint\s+run\b',
+                'inject_flags': [{'after': r'\bgolangci-lint\s+run\b',
+                                  'flags': f'--concurrency={max(2, min(4, procs // 2))}',
+                                  'unless': r'\s(--concurrency|-j)\b'}],
+                'env': {'GOMAXPROCS': str(procs)}, 'nice': 10},
             'full_suite_guard': {
                 'pattern': rf'\bgo\s+test\b{seg}\s\./\.\.\.(?=\s|$|[|;&])',
                 'message': 'heavy-gate: a full `go test ./...` is blocked on this shared machine. Run only the '
                            'packages your change touches, e.g. `go test ./internal/<pkg>/...`. If the full suite is '
                            'really needed, prefix the command with `ALLOW_FULL_SUITE=1`.'},
-        },
-        'docker': {
-            'label': 'Docker', 'color': '#00b894',
-            'hook': {'heavy_pattern': rf'\bdocker[- ]compose\b{seg}\s(up|build)\b|\bdocker\s+(build|buildx\s+build)\b',
-                     'nice': 10},
         },
         'browser': {
             'label': 'Browser', 'color': '#f2a600', 'aliases': ['chrome', 'playwright'],

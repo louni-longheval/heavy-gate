@@ -297,6 +297,44 @@
   }
   @media(prefers-reduced-motion:reduce){.tip{transition:none}}
   @media(max-width:500px){.hold {padding:6px;font-size:11px}.hold span {font-size:10px}}
+  .culprit-btn {display:inline-flex;align-items:center;gap:6px;margin-left:10px;padding:2px 9px;border-radius:999px;
+    border:1px solid color-mix(in srgb,var(--warn) 40%,var(--line));background:var(--warn-bg);color:var(--warn);
+    font:500 11.5px var(--mono);cursor:pointer;vertical-align:middle}
+  .culprit-btn:hover {border-color:var(--warn)}
+  .node:not(.vacant),.clickable tbody tr {cursor:pointer}
+  .node:not(.vacant):hover {border-color:var(--ink-3)}
+  #sheet-bg {position:fixed;inset:0;z-index:100;display:none;align-items:center;justify-content:center;padding:20px;
+    background:rgba(0,0,0,.55);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+  #sheet-bg.open {display:flex}
+  #sheet {width:min(640px,100%);max-height:85vh;overflow:auto;background:var(--card);border:1px solid var(--line);
+    border-radius:18px;padding:20px 22px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+  #sheet-head {display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+  #sheet-title {font-size:17px;font-weight:600;margin:0;word-break:break-word}
+  #sheet-sub {font:12px var(--mono);color:var(--ink-3);margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  #sheet-close {background:var(--idle-bg);border:1px solid var(--line);color:var(--ink-2);width:30px;height:30px;
+    border-radius:9px;cursor:pointer;font-size:18px;line-height:1;flex:0 0 auto}
+  #sheet-close:hover {color:var(--ink);border-color:var(--ink-3)}
+  .s-kpis {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:14px}
+  .s-kpi {background:var(--bg);border:1px solid var(--line);border-radius:11px;padding:9px 11px}
+  .s-kpi span {display:block;font-size:11px;color:var(--ink-3);margin-bottom:3px}
+  .s-kpi b {font:500 14px var(--mono)}
+  .s-lbl {display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--ink-3);
+    text-transform:uppercase;letter-spacing:.04em;margin:14px 0 6px}
+  .s-cmd {background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;
+    font:12px/1.5 var(--mono);word-break:break-all;white-space:pre-wrap;max-height:180px;overflow:auto}
+  .s-copy {background:var(--idle-bg);border:1px solid var(--line);color:var(--ink-2);border-radius:7px;
+    padding:2px 8px;font:500 11px system-ui;cursor:pointer}
+  .s-copy:hover {color:var(--ink);border-color:var(--ink-3)}
+  .s-list {display:flex;flex-wrap:wrap;gap:6px}
+  .s-chip {background:var(--bg);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:5px 9px;
+    font:11.5px var(--mono);cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .s-chip:hover {border-color:var(--ink-3)}
+  .s-chip small {color:var(--ink-3)}
+  @media(prefers-reduced-motion:no-preference){
+    @keyframes sheetIn {from {opacity:0;transform:translateY(8px) scale(.985)}}
+    #sheet-bg.open #sheet {animation:sheetIn .18s ease-out}
+  }
+  @media(max-width:600px){.s-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 <script>{const t=localStorage.getItem('lb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}</script>
 </head>
@@ -324,7 +362,7 @@
     <div class="card chart" id="c-load"><div class="chart-head"><h3>Load · 1 min</h3></div></div>
     <div class="card chart" id="c-swap"><div class="chart-head"><h3>Swap · MB</h3></div></div>
   </section>
-  <div class="section-head"><h2>Queues</h2><span class="sub">First come, first served</span></div>
+  <div class="section-head"><h2>Queues</h2><span class="sub" id="q-sub">First come, first served</span></div>
   <section class="queue" id="queues"></section>
 
   <div class="section-head"><h2>Threads</h2><span class="sub">Last hour · 10 s per segment, 10 max per job</span></div>
@@ -338,12 +376,12 @@
     <div id="tl-body"></div>
   </section>
 
-  <div class="card" style="margin-top:12px"><h3>Finished jobs</h3><div id="done"></div></div>
+  <div class="card" style="margin-top:12px"><h3>Finished jobs</h3><div id="done" class="clickable"></div></div>
 
   <div class="section-head"><h2>Machine</h2></div>
   <section class="grid two" style="margin-top:12px">
-    <div class="card"><h3>Docker containers</h3><div id="docker"></div></div>
-    <div class="card"><h3>Top processes</h3><div id="top"></div></div>
+    <div class="card"><h3>Docker containers</h3><div id="docker" class="clickable"></div></div>
+    <div class="card"><h3>Top processes</h3><div id="top" class="clickable"></div></div>
   </section>
 
   <details style="margin-top:4px" open>
@@ -351,6 +389,16 @@
     <section class="card"><div id="events"></div></section>
   </details>
 </main>
+
+<div id="sheet-bg" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+  <div id="sheet">
+    <div id="sheet-head">
+      <div><h3 id="sheet-title"></h3><div id="sheet-sub"></div></div>
+      <button id="sheet-close" type="button" aria-label="Close">×</button>
+    </div>
+    <div id="sheet-body"></div>
+  </div>
+</div>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -516,7 +564,8 @@ function renderQueue(state,g,running,waiting) {
       if (node.isConnected && track.moveBefore) track.moveBefore(node,next);
       else track.insertBefore(node,next);
     }
-    if (!job) return;
+    if (!job) { node._job = null; return; }
+    node._job = job; node._active = active; node._kind = gate.kind;
     node.title = [who(job),job.what,job.where].filter(Boolean).join(' — ');
     const marker = node.querySelector('.marker');
     marker.className = active ? 'marker live' : 'marker rank';
@@ -572,9 +621,15 @@ function renderQueue(state,g,running,waiting) {
 }
 
 function renderQueues(d) {
+  const c = d.culprit;
+  $('q-sub').innerHTML = 'First come, first served' + (c
+    ? `<button type="button" class="culprit-btn" data-pid="${esc(c.pid)}" title="Inspect high-CPU process">${esc(c.name)} · ${Math.round(c.cpu)}%</button>`
+    : '');
   for (const g of d.gates) {
     if (!queueLanes.has(g.kind)) queueLanes.set(g.kind,queueLane(g.kind));
-    renderQueue(queueLanes.get(g.kind),g,d.jobs.filter(j => j.kind === g.kind),
+    const running = d.jobs.filter(j => j.kind === g.kind)
+      .sort((a,b) => (a.via === 'bypass') - (b.via === 'bypass') || b.age_s - a.age_s);
+    renderQueue(queueLanes.get(g.kind),g,running,
       d.waiters.filter(w => w.kind === g.kind).sort((a,b) => b.age_s-a.age_s));
   }
 }
@@ -707,6 +762,7 @@ function renderTimeline(d) {
 
 function renderDone(d) {
   const jobs = d.activity.filter(iv => iv.type === 'job' && !iv.open).sort((a, b) => b.end - a.end).slice(0, 15);
+  renderDone.rows = jobs;
   $('done').innerHTML = table([
     {h: 'End', w: 70, f: iv => `<span class="muted">${hm(iv.end)}</span>`},
     {h: 'Thread', w: 130, f: iv => `<span class="owner">${esc(who(iv))}</span>`},
@@ -1234,6 +1290,111 @@ $('range').addEventListener('click', ev => {
   const h = +ev.target.dataset.h; if (!h) return;
   rangeH = h; [...$('range').children].forEach(b => b.classList.toggle('on', +b.dataset.h === h));
   if (data) renderTimeline(data);
+});
+
+// Foreground process detail sheet
+const sheet = {pid: null, timer: 0, meta: null};
+function closeSheet() {
+  clearInterval(sheet.timer); sheet.timer = 0; sheet.pid = null; sheet.meta = null;
+  $('sheet-bg').classList.remove('open');
+}
+function renderProcBody(p, meta) {
+  const kpis = `<div class="s-kpis">
+    <div class="s-kpi"><span>CPU</span><b>${p.cpu != null ? num(p.cpu, 1) + ' %' : '–'}</b></div>
+    <div class="s-kpi"><span>RAM</span><b>${p.rss_mb != null ? mb(p.rss_mb) : '–'}</b></div>
+    <div class="s-kpi"><span>Elapsed</span><b>${p.age_s != null ? dur(p.age_s) : '–'}</b></div>
+    <div class="s-kpi"><span>Nice</span><b>${p.nice != null ? p.nice : '–'}</b></div>
+  </div>`;
+  const cmd = p.args || meta?.what || '';
+  const cwd = p.cwd || meta?.where || '';
+  const parent = p.parent ? `<div class="s-lbl">Parent</div><div class="s-list"><button type="button" class="s-chip" data-pid="${p.parent.pid}"><span>${esc(p.parent.name)}</span><small>PID ${p.parent.pid} · ${Math.round(p.parent.cpu)}%</small></button></div>` : '';
+  const kids = p.children?.length ? `<div class="s-lbl">Children (${p.children.length})</div><div class="s-list">${
+    p.children.map(c => `<button type="button" class="s-chip" data-pid="${c.pid}"><span>${esc(c.name)}</span><small>PID ${c.pid} · ${Math.round(c.cpu)}% · ${mb(c.rss_mb)}</small></button>`).join('')
+  }</div>` : '';
+  $('sheet-body').innerHTML = kpis
+    + (cmd ? `<div class="s-lbl"><span>Command</span><button type="button" class="s-copy" id="s-copy">Copy</button></div><div class="s-cmd">${esc(cmd)}</div>` : '')
+    + (cwd ? `<div class="s-lbl">Working directory</div><div class="s-cmd">${esc(cwd)}</div>` : '')
+    + parent + kids;
+  const cp = $('s-copy');
+  if (cp) cp.onclick = () => { navigator.clipboard?.writeText(cmd); cp.textContent = 'Copied'; setTimeout(() => cp.textContent = 'Copy', 1200); };
+}
+async function refreshSheet() {
+  if (!sheet.pid) return;
+  try {
+    const p = await (await fetch('/api/proc?pid=' + encodeURIComponent(sheet.pid), {cache: 'no-store'})).json();
+    if (!sheet.pid || String(p.pid) !== String(sheet.pid)) return;
+    if (!p.alive) {
+      clearInterval(sheet.timer); sheet.timer = 0;
+      $('sheet-sub').innerHTML = pill('idle', 'Exited') + `<span>PID ${esc(sheet.pid)}</span>`;
+      return;
+    }
+    $('sheet-title').textContent = p.owner || sheet.meta?.title || (p.args || '').split(' ')[0] || `PID ${p.pid}`;
+    $('sheet-sub').innerHTML = pill('run', 'Live') + `<span>PID ${p.pid}</span><span>${esc(p.user)}</span><span>state ${esc(p.state)}</span>`
+      + (sheet.meta?.badge || '');
+    renderProcBody(p, sheet.meta);
+  } catch {}
+}
+function openPidSheet(pid, meta = {}) {
+  clearInterval(sheet.timer);
+  sheet.pid = Number(pid); sheet.meta = meta;
+  $('sheet-title').textContent = meta.title || `PID ${pid}`;
+  $('sheet-sub').innerHTML = pill('idle', 'Loading…') + `<span>PID ${esc(pid)}</span>` + (meta.badge || '');
+  $('sheet-body').innerHTML = '<div class="empty">Inspecting process…</div>';
+  $('sheet-bg').classList.add('open');
+  refreshSheet();
+  sheet.timer = setInterval(refreshSheet, 2000);
+}
+function openStaticSheet(title, badge, rows, cmd) {
+  clearInterval(sheet.timer); sheet.timer = 0; sheet.pid = null; sheet.meta = null;
+  $('sheet-title').textContent = title;
+  $('sheet-sub').innerHTML = badge;
+  $('sheet-body').innerHTML = `<div class="s-kpis">${rows.map(([k, v]) => `<div class="s-kpi"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}</div>`
+    + (cmd ? `<div class="s-lbl"><span>Detail</span><button type="button" class="s-copy" id="s-copy">Copy</button></div><div class="s-cmd">${esc(cmd)}</div>` : '');
+  const cp = $('s-copy');
+  if (cp) cp.onclick = () => { navigator.clipboard?.writeText(cmd); cp.textContent = 'Copied'; setTimeout(() => cp.textContent = 'Copy', 1200); };
+  $('sheet-bg').classList.add('open');
+}
+$('sheet-close').onclick = closeSheet;
+$('sheet-bg').addEventListener('click', ev => {
+  if (ev.target === $('sheet-bg')) closeSheet();
+  const chip = ev.target.closest('[data-pid]');
+  if (chip) openPidSheet(chip.dataset.pid);
+});
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && $('sheet-bg').classList.contains('open')) closeSheet(); });
+$('q-sub').addEventListener('click', ev => {
+  const b = ev.target.closest('[data-pid]');
+  if (b) openPidSheet(b.dataset.pid, {title: b.textContent});
+});
+$('queues').addEventListener('click', ev => {
+  const node = ev.target.closest('.node');
+  if (!node || !node._job) return;
+  const j = node._job, badge = `<span class="tag">${kdot(node._kind)}${esc(label(node._kind))}</span>`;
+  if (typeof j.pid === 'number') {
+    openPidSheet(j.pid, {title: who(j), what: j.what, where: j.where, badge});
+  } else {
+    openStaticSheet(who(j), badge, [['CPU', `${Math.round(j.cpu || 0)} %`], ['Elapsed', dur(j.age_s || 0)], ['Route', j.via || '–'], ['Queue', label(node._kind)]], j.what);
+  }
+});
+$('top').addEventListener('click', ev => {
+  const tr = ev.target.closest('tbody tr');
+  if (!tr || !data?.top_cpu) return;
+  const p = data.top_cpu[tr.sectionRowIndex];
+  if (p?.pid) openPidSheet(p.pid, {title: p.name});
+});
+$('done').addEventListener('click', ev => {
+  const tr = ev.target.closest('tbody tr');
+  if (!tr || !renderDone.rows) return;
+  const iv = renderDone.rows[tr.sectionRowIndex];
+  if (!iv) return;
+  const badge = `<span class="tag">${kdot(iv.kind)}${esc(label(iv.kind))}</span> ` + (iv.via === 'queue' ? pill('good', 'queued') : pill('warn', 'bypass'));
+  openStaticSheet(who(iv), badge, [['Duration', dur(iv.end - iv.start)], ['Waited', iv.via === 'queue' ? dur(iv.waited || 0) : '–'], ['Start', hms(iv.start)], ['End', hms(iv.end)]], [iv.what, iv.where].filter(Boolean).join('\n'));
+});
+$('docker').addEventListener('click', ev => {
+  const tr = ev.target.closest('tbody tr');
+  if (!tr || !data?.docker) return;
+  const c = data.docker[tr.sectionRowIndex];
+  if (!c) return;
+  openStaticSheet(c.name, pill('idle', 'Docker container'), [['CPU', c.cpu || '–'], ['RAM', c.mem || '–'], ['Status', c.status || '–'], ['Thread', who({owner: c.owner, what: c.name})]], c.image);
 });
 
 let es = null, sseLive = false;
