@@ -153,6 +153,14 @@ class ServerTest(unittest.TestCase):
             line = r.readline()
             self.assertTrue(line.startswith(b'data: '))
             self.assertEqual(json.loads(line[6:])['t'], snap['t'])
+            r.readline()  # blank SSE separator
+            snap2 = {**snap, 't': snap['t'] + 2, 'activity': [], 'events': []}
+            dash.publish(snap2, {'t': int(snap2['t']), 'load': 1.0, 'swap': 0})
+            line2 = r.readline()
+            d2 = json.loads(line2[6:])
+            self.assertEqual(d2['t'], snap2['t'])
+            self.assertNotIn('history', d2)
+            self.assertEqual(len(d2['history_delta']), 1)
         page = urllib.request.urlopen(self.base + '/', timeout=5).read().decode()
         self.assertIn('<canvas id="room"', page)
         self.assertIn('id="sheet-bg"', page)

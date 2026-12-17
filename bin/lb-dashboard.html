@@ -958,7 +958,13 @@ const room = $('room'), pen = room.getContext('2d',{alpha:false});
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 const forced = new URLSearchParams(location.search).get('tier');
 const levels = ['calm','active','busy','saturated','critical'];
-let tier = -1, heat = 0, queueSize = 0, phase = 0, clock = 0, previous = 0, raf = 0;
+let tier = -1, heat = 0, queueSize = 0, phase = 0, clock = 0, previous = 0, raf = 0, roomVisible = true;
+if (typeof IntersectionObserver !== 'undefined') {
+  new IntersectionObserver(entries => {
+    roomVisible = entries[0]?.isIntersecting ?? true;
+    resumeRoom();
+  }, {threshold: 0.01}).observe(room);
+}
 const sysLight = matchMedia('(prefers-color-scheme: light)');
 const lightMode = () => { const t = document.documentElement.dataset.theme; return t ? t === 'light' : sysLight.matches; };
 const THEMES = {auto: 'Theme: auto', light: 'Theme: light', dark: 'Theme: dark'};
@@ -990,7 +996,7 @@ function updateRoom(d) {
 function resumeRoom(){
   cancelAnimationFrame(raf);
   previous=0;
-  if(document.hidden || tier<0) return;
+  if(document.hidden || !roomVisible || tier<0) return;
   if(still.matches) heat=tier;
   workshop();
   if(!still.matches) raf=requestAnimationFrame(frame);
@@ -999,8 +1005,9 @@ function frame(ms){
   raf=requestAnimationFrame(frame);
   if(!previous) previous=ms;
   const dt=(ms-previous)/1000;
-  // Render at up to 30 fps. Only elapsed time and heat drive the cycle.
-  if(dt<1/30-.0005) return;
+  // Adaptive frame rate: 12 fps when calm, 20 fps when active, 30 fps when busy/critical.
+  const fps=tier<=0?12:tier===1?20:30;
+  if(dt<1/fps-.0005) return;
   previous=ms;
   clock+=dt;
   heat+=Math.sign(tier-heat)*Math.min(Math.abs(tier-heat),dt*2);
@@ -1230,6 +1237,13 @@ function workshop(){
   pen.restore();
 }
 
+const _memo = {};
+function changed(key, sig) {
+  if (_memo[key] === sig) return false;
+  _memo[key] = sig;
+  return true;
+}
+
 function render(d) {
   data = d; last = d.t;
   const keys = JSON.stringify(d.queues);
@@ -1251,29 +1265,42 @@ function render(d) {
   const bypass = d.jobs.filter(j => j.via === 'bypass').length;
   $('t-queue-f').innerHTML = `${roll('jobs',d.jobs.length)} job${d.jobs.length === 1 ? '' : 's'} running${bypass ? `, ${bypass} bypassing the queue` : ''}`;
 
-  renderQueues(d); renderThreads(d); renderTimeline(d); renderDone(d);
+  renderQueues(d);
+  const act = d.activity || [], actLen = act.length, actLast = actLen ? act[actLen - 1].end : 0;
+  const openCount = d.jobs.length + d.waiters.length;
+  if (changed('threads', `${openCount}|${actLen}|${actLast}|${d.jobs.map(j=>j.pid+':'+j.via).join()}|${d.waiters.map(w=>w.pid).join()}|${(d.docker||[]).length}|${openCount ? Math.floor(d.t/5) : Math.floor(d.t/30)}`))
+    renderThreads(d);
+  if (changed('tl', `${rangeH}|${actLen}|${actLast}|${openCount}|${Math.floor(d.t/15)}`))
+    renderTimeline(d);
+  const doneTop = act.filter(iv => iv.type === 'job' && !iv.open);
+  if (changed('done', `${doneTop.length}|${doneTop.length ? doneTop[doneTop.length - 1].end : 0}`))
+    renderDone(d);
   chart($('c-load'), d.history, 'load', lim.load, v => num(v, v % 1 ? 1 : 0));
   chart($('c-swap'), d.history, 'swap', lim.swap_mb, v => num(v));
 
-  $('docker').innerHTML = d.docker === null ? '<div class="empty">Docker is not available.</div>' : table([
-    {h: 'Container', cls: 'ellipsis', f: c => `<span class="mono" title="${esc(c.image)}">${esc(c.name)}</span>`},
-    {h: 'Thread', w: 110, f: c => `<span class="owner">${esc(who({owner: c.owner, what: c.name}))}</span>`},
-    {h: 'Status', cls: 'ellipsis', w: 130, f: c => `<span class="muted">${esc(c.status)}</span>`},
-    {h: 'CPU', cls: 'num', w: 60, f: c => esc(c.cpu || '…')},
-    {h: 'RAM', cls: 'num', w: 76, f: c => esc(c.mem || '…')},
-  ], d.docker, 'No containers.');
-  $('top').innerHTML = table([
-    {h: 'Process', cls: 'ellipsis', f: p => `<span title="${esc(p.name)}">${esc(p.name)}</span>`},
-    {h: 'CPU', cls: 'num', w: 60, f: p => `${Math.round(p.cpu)} %`},
-    {h: 'RAM', cls: 'num', w: 76, f: p => mb(p.rss_mb)},
-  ], d.top_cpu, '');
+  if (changed('docker', JSON.stringify(d.docker)))
+    $('docker').innerHTML = d.docker === null ? '<div class="empty">Docker is not available.</div>' : table([
+      {h: 'Container', cls: 'ellipsis', f: c => `<span class="mono" title="${esc(c.image)}">${esc(c.name)}</span>`},
+      {h: 'Thread', w: 110, f: c => `<span class="owner">${esc(who({owner: c.owner, what: c.name}))}</span>`},
+      {h: 'Status', cls: 'ellipsis', w: 130, f: c => `<span class="muted">${esc(c.status)}</span>`},
+      {h: 'CPU', cls: 'num', w: 60, f: c => esc(c.cpu || '…')},
+      {h: 'RAM', cls: 'num', w: 76, f: c => esc(c.mem || '…')},
+    ], d.docker, 'No containers.');
+  if (changed('top', JSON.stringify(d.top_cpu)))
+    $('top').innerHTML = table([
+      {h: 'Process', cls: 'ellipsis', f: p => `<span title="${esc(p.name)}">${esc(p.name)}</span>`},
+      {h: 'CPU', cls: 'num', w: 60, f: p => `${Math.round(p.cpu)} %`},
+      {h: 'RAM', cls: 'num', w: 76, f: p => mb(p.rss_mb)},
+    ], d.top_cpu, '');
   const EV = {bypass: ['warn', 'bypass'], queued: ['warn', 'queued'], go: ['good', 'passed'], 'gave-up': ['crit', 'gave up'], note: ['idle', 'note']};
-  $('events').innerHTML = table([
-    {h: 'Time', w: 80, f: e => `<span class="muted">${hms(e.t)}</span>`},
-    {h: 'Event', w: 130, f: e => pill(...(EV[e.event] || ['idle', e.event]))},
-    {h: 'Detail', cls: 'ellipsis', f: e => e.kind === 'lb' ? `<span title="${esc(e.text)}">${esc(e.text)}</span>`
-        : `<span class="tag">${kdot(e.kind)}${esc(label(e.kind))}</span> <span class="owner">${esc(who(e))}</span>${e.waited_s != null ? ` <span class="muted">· waited ${dur(e.waited_s)}</span>` : ''}`},
-  ], d.events, 'Nothing yet: the log fills in every time a job goes through heavy-gate.');
+  const evs = d.events || [];
+  if (changed('events', `${evs.length}|${evs[0]?.t || 0}|${evs[0]?.event || ''}`))
+    $('events').innerHTML = table([
+      {h: 'Time', w: 80, f: e => `<span class="muted">${hms(e.t)}</span>`},
+      {h: 'Event', w: 130, f: e => pill(...(EV[e.event] || ['idle', e.event]))},
+      {h: 'Detail', cls: 'ellipsis', f: e => e.kind === 'lb' ? `<span title="${esc(e.text)}">${esc(e.text)}</span>`
+          : `<span class="tag">${kdot(e.kind)}${esc(label(e.kind))}</span> <span class="owner">${esc(who(e))}</span>${e.waited_s != null ? ` <span class="muted">· waited ${dur(e.waited_s)}</span>` : ''}`},
+    ], evs, 'Nothing yet: the log fills in every time a job goes through heavy-gate.');
 }
 
 // Timeline legend: one swatch per configured queue, then the shared marks.
@@ -1397,14 +1424,45 @@ $('docker').addEventListener('click', ev => {
   openStaticSheet(c.name, pill('idle', 'Docker container'), [['CPU', c.cpu || '–'], ['RAM', c.mem || '–'], ['Status', c.status || '–'], ['Thread', who({owner: c.owner, what: c.name})]], c.image);
 });
 
-let es = null, sseLive = false;
+let es = null, sseLive = false, latestSnap = null, pendingRender = false;
+function mergeSnap(d) {
+  if (!d.activity && latestSnap?.activity) d.activity = latestSnap.activity;
+  if (!d.events && latestSnap?.events) d.events = latestSnap.events;
+  if (!d.history) {
+    const prev = latestSnap?.history ? latestSnap.history.slice() : [];
+    if (d.history_delta?.length) {
+      for (const row of d.history_delta) {
+        if (!prev.length || row.t > prev[prev.length - 1].t) prev.push(row);
+        else if (row.t === prev[prev.length - 1].t) prev[prev.length - 1] = row;
+      }
+      if (prev.length > 1000) prev.splice(0, prev.length - 1000);
+    }
+    d.history = prev;
+  }
+  latestSnap = d;
+  return d;
+}
+function handleSnap(d) {
+  if (!d?.t) return;
+  const full = mergeSnap(d);
+  last = full.t;
+  if (document.hidden) { pendingRender = true; return; }
+  pendingRender = false;
+  render(full);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && pendingRender && latestSnap) {
+    pendingRender = false;
+    render(latestSnap);
+  }
+});
 function connectStream() {
   if (typeof EventSource === 'undefined') { poll(); setInterval(poll, 3000); return; }
   es = new EventSource('/api/stream');
   es.onopen = () => { sseLive = true; };
   es.onmessage = ev => {
     sseLive = true;
-    try { const d = JSON.parse(ev.data); if (d.t) render(d); } catch {}
+    try { handleSnap(JSON.parse(ev.data)); } catch {}
   };
   es.onerror = () => {
     sseLive = false;
@@ -1415,8 +1473,7 @@ function connectStream() {
 }
 async function poll() {
   try {
-    const d = await (await fetch('/api/state', {cache: 'no-store'})).json();
-    if (d.t) render(d);
+    handleSnap(await (await fetch('/api/state', {cache: 'no-store'})).json());
   } catch (e) {
     $('err').innerHTML = `<div class="card" style="margin-bottom:12px">${pill('crit', 'Server stopped')} <span class="sub">Restart: <span class="mono">lb-dashboard &amp;</span></span></div>`;
   }

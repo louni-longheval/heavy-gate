@@ -558,7 +558,7 @@ def update_activity(s, now):
 
 wake_ev = threading.Event()
 sse_cond = threading.Condition()
-sse_state = {'ver': 0, 'payload': ''}
+sse_state = {'ver': 0, 'payload': '', 'delta': '', 'act_sig': None, 'ev_sig': None}
 
 
 def gate_watch_loop():
@@ -589,11 +589,26 @@ def gate_watch_loop():
                     pass
 
 
-def publish(s):
-    """Hand a snapshot to every SSE client."""
+def publish(s, new_row=None):
+    """Hand a full snapshot to new SSE clients and a compact delta to existing ones."""
     payload = json.dumps({**s, 'history': thinned(list(state['history']), s['t'])})
+    act_sig = (len(track['done']), tuple(sorted(str(k) for k in track['open'])),
+               int(s['t']) // 15 if track['open'] else 0)
+    evs = s.get('events') or []
+    ev_sig = (len(evs), evs[0]['t'] if evs else 0)
+    delta = {k: v for k, v in s.items() if k not in ('activity', 'events')}
+    if 'activity' in s and act_sig != sse_state['act_sig']:
+        delta['activity'] = s['activity']
+        sse_state['act_sig'] = act_sig
+    if 'events' in s and ev_sig != sse_state['ev_sig']:
+        delta['events'] = s['events']
+        sse_state['ev_sig'] = ev_sig
+    if new_row is not None:
+        delta['history_delta'] = [new_row]
+    delta_payload = json.dumps(delta)
     with sse_cond:
         sse_state['payload'] = payload
+        sse_state['delta'] = delta_payload
         sse_state['ver'] += 1
         sse_cond.notify_all()
 
@@ -609,15 +624,16 @@ def sampler():
             s = snapshot()
             update_activity(s, s['t'])
             state['snap'] = s
+            new_row = None
             if s['t'] - last_hist >= 2.8:
                 last_hist = s['t']
-                row = {'t': int(s['t']), 'load': s['load'][0], 'swap': s['swap']['used'],
-                       'jobs': len(s['jobs']), 'waiting': len(s['waiters']),
-                       'blocked': int(any(g['blocked'] for g in s['gates']))}
-                state['history'].append(row)
+                new_row = {'t': int(s['t']), 'load': s['load'][0], 'swap': s['swap']['used'],
+                           'jobs': len(s['jobs']), 'waiting': len(s['waiters']),
+                           'blocked': int(any(g['blocked'] for g in s['gates']))}
+                state['history'].append(new_row)
                 with open(HISTORY, 'a') as f:
-                    f.write(json.dumps(row) + '\n')
-            publish(s)
+                    f.write(json.dumps(new_row) + '\n')
+            publish(s, new_row)
         except Exception as e:  # keep serving the last good snapshot
             print('sample failed:', e, file=sys.stderr)
         if wake_ev.wait(timeout=2.0):
@@ -664,7 +680,9 @@ class Handler(BaseHTTPRequestHandler):
                             self.wfile.write(b': keepalive\n\n')
                             self.wfile.flush()
                             continue
-                        ver, payload = sse_state['ver'], sse_state['payload']
+                        first = (ver == 0)
+                        ver = sse_state['ver']
+                        payload = sse_state['payload'] if first else (sse_state['delta'] or sse_state['payload'])
                     self.wfile.write(sse_frame(payload))
                     self.wfile.flush()
             except OSError:
