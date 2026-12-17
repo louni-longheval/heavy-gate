@@ -520,8 +520,11 @@ def link_wait(job, evs):
 def update_activity(s, now):
     seen = {}
     for j in s['jobs']:
-        seen[('job', j['pid'])] = {'type': 'job', 'kind': j['kind'], 'owner': j['owner'], 'where': j['where'],
-                                   'what': j['what'], 'start': int(now - j['age_s'])}
+        iv = {'type': 'job', 'kind': j['kind'], 'owner': j['owner'], 'where': j['where'],
+              'what': j['what'], 'start': int(now - j['age_s'])}
+        if not isinstance(j['pid'], int):
+            iv['via'], iv['waited'], iv['synthetic'] = 'container', 0, True
+        seen[('job', j['pid'])] = iv
     for w in s['waiters']:
         seen[('wait', w['pid'])] = {'type': 'wait', 'kind': w['kind'], 'owner': w['owner'], 'where': w['where'],
                                     'what': '', 'start': int(now - w['age_s'])}
@@ -534,10 +537,10 @@ def update_activity(s, now):
             opened[k]['end'] = int(now)
         else:
             iv['end'] = int(now)
-            if iv['type'] == 'job':
+            if iv['type'] == 'job' and 'via' not in iv:
                 iv['via'], iv['waited'] = link_wait(iv, s['events'])
             opened[k] = iv
-    closed = [opened.pop(k) for k in [k for k in opened if k not in seen]]
+    closed = [iv for iv in (opened.pop(k) for k in [k for k in opened if k not in seen]) if not iv.get('synthetic')]
     if closed:
         track['done'].extend(closed)
         with open(ACTIVITY, 'a') as f:  # shortcut: never trimmed, ~200 bytes a job
