@@ -566,7 +566,7 @@ function renderQueue(state,g,running,waiting) {
       else track.insertBefore(node,next);
     }
     if (!job) { node._job = null; return; }
-    node._job = job; node._active = active; node._kind = gate.kind;
+    node._job = job; node._active = active; node._kind = g.kind;
     node.title = [who(job),job.what,job.where].filter(Boolean).join(' — ');
     const marker = node.querySelector('.marker');
     marker.className = active ? 'marker live' : 'marker rank';
