@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import shutil
+import time
 
 DEFAULT_PATH = '~/.config/heavy-gate/config.json'
 
@@ -40,6 +41,12 @@ QUEUE_DEFAULTS = {
 }
 
 KEY_RE = re.compile(r'[a-z0-9][a-z0-9_]*')
+# Names an agent may invent for an auto-queue: short and plain, so no paths, hashes or ids.
+DYNAMIC_RE = re.compile(r'[a-z][a-z0-9_-]{1,20}')
+RESERVED = {'init', 'status', 'quiet', 'unquiet', 'help', 'lb', 'other'}
+AUTO_DEFAULTS = {'enabled': True, 'max_dynamic': 3, 'ttl_s': 86400, 'dashboard_window_s': 3600}
+# Auto-queues are lock-only: one job passes at a time, under the global limits.
+DYNAMIC_QUEUE = {'lock_ttl': 30, 'poll_step': 5, 'max_concurrent': None, 'auto': True}
 
 
 def config_path():
@@ -134,6 +141,7 @@ def presets(host):
         },
         'node': {
             **fast, 'label': 'Node', 'color': '#84cc16', 'max_concurrent': 1, 'light_max_concurrent': 2,
+            'aliases': ['npm', 'pnpm', 'bun', 'vite'],
             # shortcut: matches tools run from node_modules only; add your global binaries if you use them
             'detect': {'heavy': r'node_modules/\S*\b(next|vite|nuxt|astro|webpack|turbo)\b.*\sbuild\b',
                        'light': r'node_modules/\S*\b(vitest|jest)\b'},
@@ -143,18 +151,18 @@ def presets(host):
                      'env': {'NODE_OPTIONS': f'--max-old-space-size={heap}'}, 'nice': 10},
         },
         'rust': {
-            **fast, 'label': 'Rust', 'color': '#e05d8a', 'max_concurrent': 1,
+            **fast, 'label': 'Rust', 'color': '#e05d8a', 'max_concurrent': 1, 'aliases': ['cargo'],
             'detect': {'heavy': r'(^|/)cargo\s+(build|test|run|bench|clippy|nextest)\b'},
             'hook': {'heavy_pattern': r'\bcargo\s+(build|test|bench|clippy|nextest)\b',
                      'env': {'CARGO_BUILD_JOBS': str(procs)}, 'nice': 10},
         },
         'python': {
-            **fast, 'label': 'Python', 'color': '#a78bfa', 'max_concurrent': 2,
+            **fast, 'label': 'Python', 'color': '#a78bfa', 'max_concurrent': 2, 'aliases': ['pytest', 'uv'],
             'detect': {'heavy': r'(^|/|\s)pytest\b'},
             'hook': {'heavy_pattern': r'\bpytest\b', 'nice': 10},
         },
         'xcode': {
-            **fast, 'label': 'Xcode', 'color': '#22b8cf', 'max_concurrent': 1,
+            **fast, 'label': 'Xcode', 'color': '#22b8cf', 'max_concurrent': 1, 'aliases': ['xcodebuild', 'swift'],
             'detect': {'heavy': r'(^|/)(xcodebuild\s|swift-build\b)', 'exclude': r'\s-(list|showBuildSettings|version)\b'},
             'hook': {'heavy_pattern': rf'\bxcodebuild\b(?!{seg}\s-(list|showBuildSettings|version)\b)|\bswift\s+(build|test)\b',
                      'inject_flags': [{'after': r'\bxcodebuild\b', 'flags': f'-jobs {procs}', 'unless': r'\s-jobs\b'}],
@@ -178,6 +186,7 @@ def defaults(host=None, toolchains=None, enable=None):
         'limits': tune(host),
         'owners': {},
         't3_discovery': True,
+        'auto_queues': dict(AUTO_DEFAULTS),
         'queues': {k: {'enabled': k in on, **q} for k, q in queues.items()},
     }
 
@@ -186,7 +195,8 @@ def resolve(user, host=None, toolchains=None):
     """A user config with every default filled in. Raises ValueError on an unusable queue."""
     host = host or user.get('host') or detect_host()
     base = defaults(host, toolchains if toolchains is not None else ({} if 'queues' in user else None))
-    cfg = {**base, **user, 'host': host, 'limits': {**base['limits'], **user.get('limits', {})}}
+    cfg = {**base, **user, 'host': host, 'limits': {**base['limits'], **user.get('limits', {})},
+           'auto_queues': {**AUTO_DEFAULTS, **user.get('auto_queues', {})}}
     pre = presets(host)
     cfg['queues'] = {}
     for key, q in (user.get('queues') or base['queues']).items():
@@ -229,6 +239,8 @@ def find_queue(cfg, name):
     cls = 'heavy'
     if name.endswith('-light'):
         name, cls = name[:-6], 'light'
+    if name in cfg['queues']:  # a queue's own name beats another queue's alias
+        return name, cls
     for key, q in cfg['queues'].items():
         if name == key or name in q.get('aliases', []):
             return key, cls
@@ -237,3 +249,116 @@ def find_queue(cfg, name):
 
 def state_dir(cfg):
     return os.path.expanduser(os.environ.get('HEAVY_GATE_DIR') or cfg.get('state_dir') or '~/.cache/heavy-gate')
+
+
+def preset_queue(cfg, key):
+    """A preset's full queue config, with the user's overrides when config.json lists it."""
+    q = cfg['queues'].get(key) or {**QUEUE_DEFAULTS, 'label': key.title(), **presets(cfg['host'])[key], 'key': key}
+    return {**q, 'enabled': True, 'auto': True}
+
+
+def dynamic_queue(cfg, rec):
+    if rec['source'] == 'preset':
+        return preset_queue(cfg, rec['key'])
+    return {**QUEUE_DEFAULTS, **DYNAMIC_QUEUE, 'label': rec['label'], 'color': rec['color'],
+            'aliases': rec.get('aliases', []), 'key': rec['key']}
+
+
+def dynamic_dir(cfg):
+    return os.path.join(state_dir(cfg), 'dynamic')
+
+
+def load_dynamic(cfg, now=None):
+    """Registered auto-queues, key -> record. Records older than ttl_s are deleted. Never touches config.json."""
+    d, now = dynamic_dir(cfg), now or time.time()
+    out = {}
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith('.json'):
+            continue
+        path = os.path.join(d, n)
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+            key = rec['key']
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if now - rec.get('last_seen', 0) > cfg['auto_queues']['ttl_s']:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        elif n == f'{key}.json':
+            out[key] = rec
+    return out
+
+
+def with_dynamic(cfg, now=None):
+    """cfg with every live auto-queue added to its queues, enabled."""
+    if not cfg['auto_queues']['enabled']:
+        return cfg
+    dyn = {k: dynamic_queue(cfg, r) for k, r in load_dynamic(cfg, now).items()}
+    return {**cfg, 'queues': {**cfg['queues'], **dyn}} if dyn else cfg
+
+
+def _save_dynamic(cfg, rec):
+    d = dynamic_dir(cfg)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"{rec['key']}.json")
+    with open(path + '.tmp', 'w') as f:
+        json.dump(rec, f)
+    os.replace(path + '.tmp', path)
+
+
+def _touch(cfg, dyn, key, source, label, now, alias=None):
+    """Create or refresh one registry record; True when it is new."""
+    rec = dyn.get(key)
+    new = rec is None
+    rec = rec or {'key': key, 'label': label, 'color': QUEUE_DEFAULTS['color'], 'source': source, 'created_at': int(now)}
+    rec['last_seen'] = int(now)
+    if alias and alias not in rec.setdefault('aliases', []):
+        rec['aliases'] = (rec['aliases'] + [alias])[-50:]  # names routed to `other`, so the dashboard can map waiters
+    _save_dynamic(cfg, rec)
+    dyn[key] = rec
+    return new
+
+
+def resolve_queue(cfg, name, now=None):
+    """'go', 'cargo-light', 'mytool'... -> (key, cls, queue config, note or None). Raises ValueError when refused.
+
+    1. an enabled queue or alias; 2. a known preset left disabled, turned on for this machine for ttl_s;
+    3. an unknown name, given its own lock-only queue up to max_dynamic, then the shared `other` queue."""
+    auto, now = cfg['auto_queues'], now or time.time()
+    hit = find_queue(cfg, name)
+    if hit and cfg['queues'][hit[0]].get('enabled', True):
+        return hit[0], hit[1], cfg['queues'][hit[0]], None
+    preset = find_queue({'queues': {k: cfg['queues'].get(k, p) for k, p in presets(cfg['host']).items()}}, name)
+    if not auto['enabled'] or (hit and not preset):
+        if hit:  # disabled: never blocks
+            return hit[0], hit[1], cfg['queues'][hit[0]], None
+        raise ValueError(f"unknown queue {name!r}; queues: {', '.join(enabled(cfg))}")
+    dyn = load_dynamic(cfg, now)
+    if preset:
+        key, cls = preset
+        q = preset_queue(cfg, key)
+        new = _touch(cfg, dyn, key, 'preset', q['label'], now)
+        return key, cls, q, f'auto-queue enabled preset: {key}' if new else None
+    cls = 'heavy'
+    if name.endswith('-light'):
+        name, cls = name[:-6], 'light'
+    if not DYNAMIC_RE.fullmatch(name) or name in RESERVED:
+        raise ValueError(f'invalid queue name {name!r}: use 2-21 lowercase letters, digits, - or _, starting with a letter')
+    if name in dyn or name in dyn.get('other', {}).get('aliases', []):
+        key = name if name in dyn else 'other'
+        _touch(cfg, dyn, key, None, None, now)
+        return key, cls, dynamic_queue(cfg, dyn[key]), None
+    # shortcut: two first calls at the same instant may both pass the count; fine for a cap of a few queues
+    n = sum(r['source'] == 'dynamic' for r in dyn.values())
+    if n < auto['max_dynamic']:
+        _touch(cfg, dyn, name, 'dynamic', name.title(), now)
+        return name, cls, dynamic_queue(cfg, dyn[name]), f"auto-queue created: {name} ({n + 1}/{auto['max_dynamic']})"
+    _touch(cfg, dyn, 'other', 'other', 'Other', now, alias=name)
+    return 'other', cls, dynamic_queue(cfg, dyn['other']), f'auto-queue cap reached -> other (requested: {name})'

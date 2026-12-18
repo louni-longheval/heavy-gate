@@ -138,8 +138,8 @@ heavy-gate init --print         # the config it would write
 heavy-gate init --queues go,docker --force   # choose the presets yourself
 ```
 
-Presets: `flutter`, `go`, `docker`, `browser` (aliases `chrome`, `playwright`), `node`, `rust`, `python`,
-`xcode`. `gradle` is detected and reported, with no preset yet.
+Presets (aliases in brackets): `flutter`, `go`, `docker`, `browser` (`chrome`, `playwright`), `node` (`npm`,
+`pnpm`, `bun`, `vite`), `rust` (`cargo`), `python` (`pytest`, `uv`), `xcode` (`xcodebuild`, `swift`). `gradle` is detected and reported, with no preset yet.
 
 ## Configuration
 
@@ -207,6 +207,14 @@ Top-level fields:
 - `t3_discovery`: name jobs after T3 Code threads when `~/.t3/userdata/statev2.sqlite` exists; skipped
   silently otherwise.
 - `state_dir` (default `~/.cache/heavy-gate`, or `HEAVY_GATE_DIR`), `dashboard.port` (default 8765).
+- `auto_queues` (default `{"enabled": true, "max_dynamic": 3, "ttl_s": 86400, "dashboard_window_s": 3600}`):
+  what `heavy-gate <name>` does when `<name>` is not an enabled queue. A disabled preset (or its alias) is
+  turned on for this machine. Any other name matching `[a-z][a-z0-9_-]{1,20}` gets its own lock-only queue
+  (one job at a time, under the global limits), up to `max_dynamic` of them; later names share one queue,
+  `other`. Other names exit 2. Auto-queues live in `<state_dir>/dynamic/`, never in `config.json`, expire
+  `ttl_s` after their last call, and show on the dashboard with an `auto` tag while in use (a job, a
+  waiter, a held lock, or a call within `dashboard_window_s`). `"enabled": false` restores the strict
+  behavior: unknown names exit 2 and disabled queues pass at once.
 
 ## Commands
 

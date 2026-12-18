@@ -97,6 +97,37 @@ class QueueSnapshotTest(unittest.TestCase):
         self.assertEqual(dash.CWD_OWNER.get('/tmp/demo-wt'), 'Demo Thread')
 
 
+class AutoQueueDashboardTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(shutil.rmtree, config.dynamic_dir(dash.CFG), True)
+        self.now = time.time()
+
+    def register(self, name, age_s=0):
+        with mock.patch.dict(os.environ, {'HEAVY_GATE_DIR': dash.GATE_DIR}):
+            config.resolve_queue(dash.CFG, name, self.now - age_s)
+
+    def test_active_dynamic_queues_show_with_auto(self):
+        self.register('ffmpeg')
+        self.register('cargo')
+        self.register('blender', age_s=2 * 3600)    # past dashboard_window_s, within ttl_s: hidden when idle
+        self.register('oldtool', age_s=2 * 86400)   # past ttl_s: pruned
+        meta = {q['key']: q for q in dash.queue_meta()}
+        self.assertEqual(list(meta), ['flutter', 'go', 'rust', 'mytool', 'ffmpeg'])
+        self.assertEqual((meta['ffmpeg']['auto'], meta['rust']['auto']), (True, True))
+        self.assertNotIn('auto', meta['go'])
+        self.assertFalse(os.path.exists(os.path.join(config.dynamic_dir(dash.CFG), 'oldtool.json')))
+        g = {x['kind']: x for x in dash.gates(metrics(), [], [{'kind': 'blender'}], None)}
+        self.assertEqual(g['blender']['waiting'], 1)  # a waiter brings it back
+        self.assertIn('load 999', dash.gates(metrics(load=999), [], [], None)[-1]['blocked'])
+        jobs, waiters = dash.classify([{'pid': 1, 'ppid': 0, 'cpu': 0, 'rss_mb': 1, 'age_s': 1,
+                                        'args': '/usr/bin/python3 /h/bin/heavy-gate blender 60'}],
+                                      {}, config.with_dynamic(dash.CFG))
+        self.assertEqual(waiters[0]['kind'], 'blender')
+        s = dash.snapshot()
+        self.assertIn('ffmpeg', [q['key'] for q in s['queues']])
+        self.assertNotIn('oldtool', [g['kind'] for g in s['gates']])
+
+
 class ActivityTest(unittest.TestCase):
     def setUp(self):
         dash.track['open'].clear()

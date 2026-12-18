@@ -21,6 +21,7 @@ from heavy_gate.core import run  # noqa: E402
 
 CFG = config.load()
 GATE_DIR = config.state_dir(CFG)
+CFG['state_dir'] = GATE_DIR  # config helpers (auto-queue registry) read the same folder
 EVENTS = os.path.join(GATE_DIR, 'events.log')
 ACTIVITY = os.path.join(GATE_DIR, 'activity.jsonl')  # closed job/wait/container intervals, one JSON per line
 HISTORY = os.path.join(GATE_DIR, 'history.jsonl')    # one machine sample per line, kept 24 h across restarts
@@ -186,7 +187,7 @@ def cwd_of(pid):
     return ''
 
 
-def classify(rows, queues):
+def classify(rows, queues, cfg=None):
     """Heavy jobs and heavy-gate waiters among the processes, with their folder and owner."""
     by_pid = {r['pid']: r for r in rows}
     jobs = core.jobs_of(rows, queues)
@@ -194,7 +195,7 @@ def classify(rows, queues):
     for r in rows:
         name = core.waiter_queue(r['args'])
         if name:
-            hit = config.find_queue(CFG, name)
+            hit = config.find_queue(cfg or CFG, name)
             waiters.append(dict(r, kind=hit[0] if hit else name))
     for r in jobs + waiters:
         r['cwd'] = cwd_of(r['pid'])
@@ -332,25 +333,49 @@ def events():
     return out[-40:][::-1]
 
 
-def gates(m, jobs, waiters, quiet, now=None):
+def lock_age(key, now=None):
+    try:
+        return int((now or time.time()) - os.stat(os.path.join(GATE_DIR, key + '.lock')).st_mtime)
+    except OSError:
+        return None
+
+
+def live_cfg(jobs, waiters, now=None, cfg=None):
+    """CFG plus the auto-queues in use: a job, a waiter, a held lock, or a call within dashboard_window_s."""
+    now = now or time.time()
+    cfg = cfg or config.with_dynamic(CFG, now)
+    dyn = config.load_dynamic(CFG, now) if CFG['auto_queues']['enabled'] else {}
+    used = {x['kind'] for x in jobs + waiters}
+    window = CFG['auto_queues']['dashboard_window_s']
+
+    def active(k):
+        age = lock_age(k, now)
+        return (k in used or (age is not None and age < cfg['queues'][k]['lock_ttl'])
+                or now - dyn[k].get('last_seen', 0) < window)
+    drop = [k for k in dyn if k in cfg['queues'] and not active(k)]
+    # a preset the registry turned on goes back to its config.json state when idle
+    return {**cfg, 'queues': {k: (CFG['queues'][k] if k in drop else q) for k, q in cfg['queues'].items()
+                              if k not in drop or k in CFG['queues']}}
+
+
+def gates(m, jobs, waiters, quiet, now=None, cfg=None):
     """One status per enabled queue. blocked: the machine is too loaded for anyone."""
-    counted = [j for j in jobs if CFG['queues'].get(j['kind'], {}).get('max_concurrent')]
-    why = core.global_block(CFG['limits'], m, quiet, counted)
+    cfg = cfg or live_cfg(jobs, waiters, now)
+    counted = [j for j in jobs if cfg['queues'].get(j['kind'], {}).get('max_concurrent')]
+    why = core.global_block(cfg['limits'], m, quiet, counted)
     out = []
-    for key, q in config.enabled(CFG).items():
-        try:
-            lock_age = int((now or time.time()) - os.stat(os.path.join(GATE_DIR, key + '.lock')).st_mtime)
-        except OSError:
-            lock_age = None
-        out.append({'kind': key, 'blocked': why, 'full': core.busy(CFG, key, 'heavy', m, jobs, quiet) is not None,
+    for key, q in config.enabled(cfg).items():
+        lock_age_s = lock_age(key, now)
+        out.append({'kind': key, 'blocked': why, 'full': core.busy(cfg, key, 'heavy', m, jobs, quiet) is not None,
                     'running': sum(j['kind'] == key for j in jobs), 'waiting': sum(w['kind'] == key for w in waiters),
-                    'lock_held': lock_age is not None and lock_age < q['lock_ttl'], 'lock_age': lock_age,
+                    'lock_held': lock_age_s is not None and lock_age_s < q['lock_ttl'], 'lock_age': lock_age_s,
                     'lock_ttl': q['lock_ttl']})
     return out
 
 
-def queue_meta():
-    return [{'key': k, 'label': q['label'], 'color': q['color']} for k, q in config.enabled(CFG).items()]
+def queue_meta(cfg=None):
+    return [{'key': k, 'label': q['label'], 'color': q['color'], **({'auto': True} if q.get('auto') else {})}
+            for k, q in config.enabled(cfg or live_cfg([], [])).items()]
 
 
 def proc_detail(pid):
@@ -407,8 +432,10 @@ def snapshot():
     m = core.metrics()
     m['cpu_idle'] = cpu_stats.get('idle')
     rows = core.processes()
-    enabled_q = config.enabled(CFG)
-    jobs, waiters = classify(rows, enabled_q)
+    all_cfg = config.with_dynamic(CFG)
+    enabled_q = config.enabled(all_cfg)
+    jobs, waiters = classify(rows, enabled_q, all_cfg)
+    cfg = live_cfg(jobs, waiters, cfg=all_cfg)
     quiet = core.read_quiet(GATE_DIR)
     ctrs = containers()
     # Surface heavy active Docker containers (>= 25% CPU) in the docker queue if enabled and not already shown via CLI
@@ -428,7 +455,7 @@ def snapshot():
                 })
     name = lambda r: os.path.basename(r['args'].split(' --')[0].split(' -')[0])[:48]
     top = sorted(rows, key=lambda r: -r['cpu'])[:6]
-    gate_list = gates(m, jobs, waiters, quiet)
+    gate_list = gates(m, jobs, waiters, quiet, cfg=cfg)
     culprit = None
     if any(g['blocked'] for g in gate_list):
         for r in top:
@@ -441,7 +468,7 @@ def snapshot():
         'load': [round(x, 2) for x in m['load']], 'cpu': dict(cpu_stats),
         'swap': {'used': int(m['swap_used']), 'total': int(m['swap_total'])},
         'pressure': m['pressure'], 'memory': core.memory(),
-        'queues': queue_meta(), 'gates': gate_list, 'culprit': culprit, 'jobs': jobs, 'waiters': waiters,
+        'queues': queue_meta(cfg), 'gates': gate_list, 'culprit': culprit, 'jobs': jobs, 'waiters': waiters,
         'docker': ctrs, 'events': events(),
         'top_cpu': [{'pid': r['pid'], 'name': name(r), 'cpu': r['cpu'], 'rss_mb': r['rss_mb']} for r in top],
         'limits': {'load': CFG['limits']['load_max'], 'swap_mb': CFG['limits']['swap_max_mb'],

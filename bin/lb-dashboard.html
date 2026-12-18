@@ -80,6 +80,7 @@
   .queue .gate-head,.queue .controls,.queue .title,.queue .detail {display:flex;align-items:center;gap:7px}
   .queue .gate-head,.queue .controls {justify-content:space-between}
   .queue .gate b {font-weight:550}
+  .queue .auto {margin-left:6px;padding:0 5px;border:1px solid var(--grid);border-radius:5px;color:var(--ink-3);font-size:10px;font-weight:400}
   .queue .reason {color:var(--warn);font-size:12px;margin-top:5px;overflow-wrap:anywhere}
   .queue .controls {margin-top:7px;color:var(--ink-2);font-size:12px}
   .queue button {border:1px solid var(--grid);background:var(--chip);color:var(--ink);border-radius:7px;width:30px;height:24px;cursor:pointer}
@@ -431,7 +432,7 @@ function queueLane(kind) {
   lane.className = 'lane';
   lane.style.setProperty('--kind', kcolor(kind));
   lane.innerHTML = `<div class="gate">
-    <div class="gate-head"><b>${kdot(kind)}${esc(label(kind))}</b><span class="pill"></span></div>
+    <div class="gate-head"><b>${kdot(kind)}${esc(label(kind))}${QUEUES[kind]?.auto ? '<span class="auto" title="Created on demand">auto</span>' : ''}</b><span class="pill"></span></div>
     <div class="fold"><div><div class="reason"></div></div></div>
     <div class="fold"><div><div class="controls"><button aria-label="Previous jobs">←</button><span></span><button aria-label="Next jobs">→</button></div></div></div>
     <i class="socket out"></i></div>

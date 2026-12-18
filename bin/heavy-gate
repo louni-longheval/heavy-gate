@@ -25,16 +25,20 @@ def die(msg, code=2):
 
 
 def gate(cfg, name, max_wait):
-    hit = config.find_queue(cfg, name)
-    if not hit:
-        die(f"unknown queue {name!r}; queues: {', '.join(config.enabled(cfg))}")
-    key, cls = hit
-    q = cfg['queues'][key]
+    try:
+        key, cls, q, note = config.resolve_queue(cfg, name)
+    except ValueError as e:
+        die(str(e))
     if not q.get('enabled', True):
         print(f'heavy-gate: queue {key} is disabled, go', file=sys.stderr)
         return
     state = config.state_dir(cfg)
     os.makedirs(state, exist_ok=True)
+    if note:
+        core.log_event(state, 'lb', 'note', where=note)
+        print(f'heavy-gate: {note}', file=sys.stderr)
+    cfg = config.with_dynamic(cfg)
+    cfg = {**cfg, 'queues': {**cfg['queues'], key: q}}
     lock = os.path.join(state, f'{key}.lock')
     ttl, step, early = q['lock_ttl'], q['poll_step'], q.get('early_release_s')
     queues = config.enabled(cfg)
@@ -111,6 +115,7 @@ def init(args):
 def status(cfg):
     state = config.state_dir(cfg)
     m, quiet = core.metrics(), core.read_quiet(state)
+    cfg = config.with_dynamic(cfg)
     queues = config.enabled(cfg)
     rows = core.processes()
     jobs = core.jobs_of(rows, queues)
@@ -125,7 +130,7 @@ def status(cfg):
         mine = [j for j in jobs if j['kind'] == key]
         n_wait = sum(1 for w in waiters if (config.find_queue(cfg, w) or [None])[0] == key)
         why = core.busy(cfg, key, 'heavy', m, jobs, quiet)
-        print(f"  {key:<10} {len(mine)} running, {n_wait} waiting · {'wait: ' + why if why else 'free'}")
+        print(f"  {key + (' (auto)' if q.get('auto') else ''):<10} {len(mine)} running, {n_wait} waiting · {'wait: ' + why if why else 'free'}")
         for j in mine:
             print(f"    {j['pid']:>7} {j['what']}")
 
