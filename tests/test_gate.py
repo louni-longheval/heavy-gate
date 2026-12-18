@@ -118,6 +118,15 @@ class DetectTest(unittest.TestCase):
         self.assertEqual(self.kind('/opt/bin/mytool run --all'), ('mytool', 'heavy'))
         self.assertIsNone(self.kind('mytool help'))
 
+    def test_nested_child_job_is_deduplicated(self):
+        rows = [
+            {'pid': 100, 'ppid': 1, 'cpu': 0, 'rss_mb': 1, 'age_s': 10, 'args': '/opt/homebrew/bin/go run github.com/99designs/gqlgen generate'},
+            {'pid': 101, 'ppid': 100, 'cpu': 0, 'rss_mb': 1, 'age_s': 9, 'args': '/tmp/gqlgen generate'},
+            {'pid': 102, 'ppid': 101, 'cpu': 50, 'rss_mb': 10, 'age_s': 2, 'args': 'go build ./internal/graph/...'},
+        ]
+        jobs = core.jobs_of(rows, self.queues)
+        self.assertEqual([j['pid'] for j in jobs], [100])
+
     def test_wrappers_and_gates_are_not_jobs(self):
         self.assertIsNone(self.kind("/bin/zsh -c cd /x && /usr/local/go/bin/go test ./a/..."))
         self.assertIsNone(self.kind('bash -lc "cargo build"'))

@@ -141,7 +141,23 @@ def jobs_of(rows, queues):
         hit = match_job(r['args'], queues)
         if hit:
             out.append(dict(r, kind=hit[0], cls=hit[1], what=describe(r['args'], queues[hit[0]])))
-    return out
+    if len(out) <= 1:
+        return out
+    # Drop nested child jobs spawned by an already-tracked parent job (e.g. codegen invoking `go build`).
+    by_pid = {r['pid']: r['ppid'] for r in rows}
+    job_pids = {j['pid'] for j in out}
+
+    def has_job_ancestor(pid):
+        cur = by_pid.get(pid, 0)
+        for _ in range(8):
+            if cur <= 1:
+                return False
+            if cur in job_pids:
+                return True
+            cur = by_pid.get(cur, 0)
+        return False
+
+    return [j for j in out if not has_job_ancestor(j['pid'])]
 
 
 def read_quiet(state, now=None):
