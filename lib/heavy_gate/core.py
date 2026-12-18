@@ -7,8 +7,9 @@ import sys
 import time
 
 IS_MAC = sys.platform == 'darwin'
-# A shell running a whole command line (`zsh -c "cd x && go test"`) is not the job itself.
+# A shell running a command (`zsh -c ...`) or a #!/bin/sh PATH wrapper (`/bin/sh ~/.local/bin/go ...`) is not the job itself.
 SHELL_WRAPPER = re.compile(r'^(\S*/)?(ba|z|da|k)?sh\s+(-\S+\s+)*-\w*c\b')
+SHELL_PROC = re.compile(r'^(\S*/)?(ba|z|da|k)?sh\b')
 GATE_PROC = re.compile(r'(^|/)heavy-gate\s+(\S+)')
 
 
@@ -115,7 +116,7 @@ def describe(args, q):
 
 def match_job(args, queues):
     """(queue, 'heavy'|'light') when this command line is a heavy job of an enabled queue."""
-    if SHELL_WRAPPER.search(args) or GATE_PROC.search(args):
+    if SHELL_PROC.search(args) or GATE_PROC.search(args):
         return None
     for key, q in queues.items():
         d = q.get('detect') or {}

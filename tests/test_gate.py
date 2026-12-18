@@ -131,6 +131,8 @@ class DetectTest(unittest.TestCase):
     def test_wrappers_and_gates_are_not_jobs(self):
         self.assertIsNone(self.kind("/bin/zsh -c cd /x && /usr/local/go/bin/go test ./a/..."))
         self.assertIsNone(self.kind('bash -lc "cargo build"'))
+        self.assertIsNone(self.kind('/bin/sh /Users/u/.local/bin/go run github.com/99designs/gqlgen generate'))
+        self.assertIsNone(self.kind('/bin/sh /Users/u/.local/bin/docker compose up -d'))
         self.assertIsNone(self.kind('python3 /h/.local/bin/heavy-gate go 600'))
         self.assertIsNone(self.kind('grep flutter_tools.snapshot test'))
 
